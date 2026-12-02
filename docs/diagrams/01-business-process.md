@@ -57,3 +57,7 @@ Sources: `core/pipeline.ts` (`runTick`, `buildOutputs`), `entry/node.ts` (`once`
 
 - จะ deploy บน Cloudflare Workers, container หรือคงเป็น local tool (verdict `showcase`)
 - routing contract ต้นฉบับย้ายจาก solo-empire ไปอยู่ repo ไหน [ต้องยืนยัน]
+
+## ขั้นส่งต่องานตามบทบาท
+
+ดูจุดเริ่มงาน ผลที่ต้องตรวจ และเงื่อนไขพักใน [คู่มือส่งต่องาน](../lifecycle/ROLE-HANDOFFS.md)
