@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import worker from '../entry/cloudflare.js';
 
@@ -50,4 +53,47 @@ test('Node entry reports which variables are missing instead of "unexpected erro
   assert.match(output, /ONEDRIVE_CLIENT_ID is not set/);
   assert.match(output, /AI_GATEWAY_TOKEN is not set/);
   assert.doesNotMatch(output, /unexpected error/);
+});
+
+test('Node eval preserves the registry when no sample is scored', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'media-eval-fixture-'));
+  try {
+    const manifest = join(scratch, 'manifest.json');
+    const registry = join(scratch, 'registry.json');
+    const original = '{"providers":{},"stt_routes":{"en":[]},"updated_at":"2026-01-01"}\n';
+    writeFileSync(registry, original);
+    writeFileSync(join(scratch, 'reference.txt'), 'synthetic reference');
+    writeFileSync(manifest, JSON.stringify([
+      { url: 'https://example.invalid/fixture.wav', reference: 'reference.txt', language: 'en' },
+    ]));
+    const run = spawnSync(process.execPath, [
+      '--import', 'tsx', 'entry/node.ts', 'eval', '--manifest', manifest,
+      '--registry', registry, '--out', scratch, '--write',
+    ], { env: { PATH: process.env.PATH ?? '' }, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /own_eval unchanged: no successful samples/);
+    assert.equal(readFileSync(registry, 'utf8'), original);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('Node reports missing Upstash settings before initializing the state backend', () => {
+  const env = {
+    PATH: process.env.PATH ?? '',
+    MEDIA_STATE: 'upstash',
+    ONEDRIVE_CLIENT_ID: 'local-fixture-client',
+    AI_GATEWAY_URL: 'https://example.invalid',
+    AI_GATEWAY_TOKEN: 'local-fixture-gateway',
+  };
+  const run = spawnSync(process.execPath, ['--import', 'tsx', 'entry/node.ts', 'once'], {
+    env, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(run.status, 1);
+  const events = run.stdout.trim().split('\n').map(line => JSON.parse(line));
+  const event = events.find(entry => entry.event === 'media.config_invalid');
+  assert(event);
+  assert.match(event.problems, /UPSTASH_REDIS_REST_URL is not set/);
+  assert.match(event.problems, /UPSTASH_REDIS_REST_TOKEN is not set/);
+  assert.doesNotMatch(run.stdout + run.stderr, /local-fixture-gateway/);
 });

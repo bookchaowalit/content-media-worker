@@ -34,7 +34,11 @@ export function selectKv(env: WorkerEnv, fetchFn: FetchLike, platformKv?: KeyVal
 /** Lists configuration problems by variable name only; never values. */
 export function configurationProblems(env: WorkerEnv): string[] {
   const problems: string[] = [];
-  for (const name of ['ONEDRIVE_CLIENT_ID', 'AI_GATEWAY_URL', 'AI_GATEWAY_TOKEN']) {
+  const requiredNames = ['ONEDRIVE_CLIENT_ID', 'AI_GATEWAY_URL', 'AI_GATEWAY_TOKEN'];
+  if (env.MEDIA_STATE?.trim() === 'upstash') {
+    requiredNames.push('UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN');
+  }
+  for (const name of requiredNames) {
     if (!(env[name] || '').trim()) problems.push(`${name} is not set`);
   }
   return problems;

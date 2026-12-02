@@ -203,15 +203,18 @@ export async function evalCommand(argv: string[], env: WorkerEnv): Promise<numbe
 
   const rows = summarizeEval(results, registry);
   const today = new Date().toISOString().slice(0, 10);
+  const hasScores = rows.some(row => row.samples > 0);
   const outDir = text(args.out) ?? '.media-worker';
   await mkdir(outDir, { recursive: true });
   const reportPath = join(outDir, `eval-report-${today}.json`);
   await writeFile(reportPath, JSON.stringify({ contract: 'solo-empire.media-stt-eval.v1', evaluated_at: today, rows }, null, 2));
   console.table(rows);
   say(`report: ${reportPath}`);
-  if (args.write) {
+  if (args.write && hasScores) {
     await writeFile(registryPath, `${JSON.stringify(applyOwnEval(registry, rows, today), null, 2)}\n`);
     say(`own_eval written to ${registryPath}; rebuild/redeploy the worker so the bundled registry picks it up`);
+  } else if (args.write) {
+    say('own_eval unchanged: no successful samples');
   }
-  return rows.some(row => row.samples > 0) ? 0 : 1;
+  return hasScores ? 0 : 1;
 }

@@ -77,10 +77,10 @@ async function main(mode: string): Promise<number> {
   const env = process.env;
   if (mode === 'transcribe') return transcribeCommand(process.argv.slice(3), env);
   if (mode === 'eval') return evalCommand(process.argv.slice(3), env);
-  const kv = stateStore(env);
 
   if (mode === 'login') {
     if (!env.ONEDRIVE_CLIENT_ID) throw new Error('ONEDRIVE_CLIENT_ID is not set');
+    const kv = stateStore(env);
     const refreshToken = await deviceCodeLogin({
       clientId: env.ONEDRIVE_CLIENT_ID,
       tenant: env.ONEDRIVE_TENANT || 'consumers',
@@ -98,6 +98,7 @@ async function main(mode: string): Promise<number> {
     log('media.config_invalid', { problems: problems.join('; ') });
     return 1;
   }
+  const kv = stateStore(env);
   const extraSinks = { file: new FileSink(env.MEDIA_OUTPUT_DIR || 'media-output') };
 
   if (mode === 'once') {
