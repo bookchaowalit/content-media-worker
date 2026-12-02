@@ -22,4 +22,6 @@ docker build -t solo-media-worker .
 
 คีย์อยู่ใน `.env.local` (gitignored) ห้าม commit.
 
+เมื่อใช้ file sink หรือ `transcribe` บน Node/Linux โปรแกรมสร้างโฟลเดอร์ผลลัพธ์ใหม่ด้วย permission `0700` และแทนที่ transcript, SRT และ summary ด้วยไฟล์ใหม่ permission `0600`
+
 Sentry (ตัวเลือก): ตั้ง `SENTRY_DSN` บนโฮสต์ที่รัน Node entry; ไม่ตั้ง = ปิด. ส่งเฉพาะ error ที่ผ่าน allowlist (`core/sentry.ts`). สถานะและข้อจำกัดดู `PRODUCT.md`.

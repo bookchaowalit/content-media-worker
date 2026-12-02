@@ -13,15 +13,16 @@
  */
 
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import * as Sentry from '@sentry/node';
 import { buildPipelineDeps, configurationProblems, selectKv } from '../core/config.js';
 import { errorSummary } from '../core/http.js';
 import { runTick } from '../core/pipeline.js';
 import { sentryOptions } from '../core/sentry.js';
-import type { KeyValueStore, MediaItem, OutputFile, OutputSink, WorkerLog } from '../core/types.js';
+import type { KeyValueStore, WorkerLog } from '../core/types.js';
 import { deviceCodeLogin, ONEDRIVE_REFRESH_KEY } from '../sources/onedrive.js';
 import { evalCommand, transcribeCommand } from './tools.js';
+import { FileSink } from './local-output.js';
 
 /** JSON-file store for single-instance hosts with a persistent volume. */
 class FileKv implements KeyValueStore {
@@ -53,16 +54,6 @@ class FileKv implements KeyValueStore {
   async delete(key: string) {
     delete (await this.load())[key];
     await this.flush();
-  }
-}
-
-class FileSink implements OutputSink {
-  readonly id = 'file';
-  constructor(private readonly dir: string) {}
-  async write(item: MediaItem, files: OutputFile[]): Promise<void> {
-    const folder = join(this.dir, item.folder_path.replace(/[^\w฀-๿/ .-]/g, '_').replace(/^\/+/, ''));
-    await mkdir(folder, { recursive: true });
-    for (const file of files) await writeFile(join(folder, file.name.replace(/[\\/]/g, '_')), file.content, 'utf8');
   }
 }
 
