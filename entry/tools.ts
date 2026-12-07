@@ -24,6 +24,7 @@ import { transcribeAndWait } from '../core/transcribe.js';
 import { createSttAdapter, type WorkerEnv } from '../stt/index.js';
 import { createGatewaySummarizer } from '../summarize/gateway.js';
 import { writeLocalOutputs } from './local-output.js';
+import { recordOutputReceipt } from './output-receipt.js';
 
 export function parseArgs(argv: string[]): Record<string, string | true> {
   const args: Record<string, string | true> = {};
@@ -87,6 +88,13 @@ export async function transcribeCommand(argv: string[], env: WorkerEnv): Promise
   const outDir = text(args.out) ?? env.MEDIA_OUTPUT_DIR ?? 'media-output';
   const files = buildOutputs(name, decision, providerId, transcript, summary);
   for (const path of await writeLocalOutputs(outDir, files)) say(`wrote ${path}`);
+  if (env.MEDIA_OUTPUT_RECEIPT_PATH) {
+    try {
+      await recordOutputReceipt(env.MEDIA_OUTPUT_RECEIPT_PATH, new Date().toISOString());
+    } catch {
+      say('media output was written; the private receipt could not be recorded');
+    }
+  }
   return 0;
 }
 

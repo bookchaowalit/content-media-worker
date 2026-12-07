@@ -26,7 +26,9 @@ flowchart TD
   RETRY -->|no| FAILED["failed"]
   TRANS --> SUM["summarize/gateway.ts: POST /api/ai/generate (route media-summary-*, ย่อทีละ chunk)"]
   SUM --> SINK["sink: transcript + SRT + Markdown summary ไป OneDrive หรือโฟลเดอร์ในเครื่อง"]
-  SINK --> DONE["done"]
+  SINK --> DONE["Save done after every output is acknowledged"]
+  DONE --> CLEAN["Purge transient data and record an optional private completion timestamp"]
+  CLEAN -->|retry needed| CLEAN
 ```
 
 Sources: `core/pipeline.ts` (`runTick`, `buildOutputs`), `entry/node.ts` (`once`, `loop`, `login`, `transcribe`, `eval`), `entry/cloudflare.ts` (`scheduled`, `fetch` = health only), `sources/onedrive.ts`, `state/kv.ts`, `stt/index.ts`, `summarize/gateway.ts`, `vendor/media_router.ts`, `PRODUCT.md`
@@ -52,6 +54,7 @@ Sources: `core/pipeline.ts` (`runTick`, `buildOutputs`), `entry/node.ts` (`once`
 | G4 | ไม่มี spend cap ใน repo นอกจาก token budget ต่อ call และ job cap ต่อ tick → owner ตัดสินเรื่อง budget | decide | owner | `PRODUCT.md` §AI |
 | G5 | `vendor/` เป็นสำเนาที่อาจ drift จากต้นฉบับ → ระบุต้นฉบับที่ใช้ sync | todo | claude | `README.md`; `PRODUCT.md` §Limits |
 | G6 | ไม่มี CI ตาม product card → shared CI ทุก push | done | claude | `.github/workflows/ci.yml` |
+| G7 | Worker เคยลบข้อมูลชั่วคราวก่อนบันทึกสถานะสำเร็จ → บันทึกผล terminal ก่อน cleanup และเพิ่มหลักฐานเวลาแบบส่วนตัวสำหรับ Node | doing | content-media-worker | เทสต์ครอบคลุม state write, cleanup, sink และ receipt ใช้ข้อมูลสังเคราะห์ ยังรอหลักฐานการใช้งานจริง |
 
 ## Open questions
 

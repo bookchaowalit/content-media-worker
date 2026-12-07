@@ -42,6 +42,8 @@ export interface PipelineDeps {
   now?: () => Date;
   maxJobsPerTick?: number;
   maxAttempts?: number;
+  /** Record the completion time of a batch after its output and terminal state are saved. */
+  onOutputCommitted?: (completedAt: string) => Promise<void>;
   /** Lease length for the per-tick lock on stores that support it. */
   lockSeconds?: number;
   /** Override for tests; defaults to the registry-driven adapter factory. */
@@ -118,14 +120,51 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
   try {
     const active = new Set((await getJson<string[]>(deps.kv, ACTIVE_KEY)) || []);
     const saveActive = () => putJson(deps.kv, ACTIVE_KEY, [...active]);
+    const finishTerminal = async (job: JobRecord) => {
+      const id = job.item.id;
+      let retry = false;
+      for (const key of [transcriptKey(id), summaryKey(id)]) {
+        try {
+          await deps.kv.delete(key);
+        } catch {
+          retry = true;
+        }
+      }
+      if (retry) log('media.cleanup_pending');
+      if (job.status === 'done' && deps.onOutputCommitted) {
+        try {
+          await deps.onOutputCommitted(job.updated_at);
+        } catch {
+          retry = true;
+          log('media.output_receipt_pending');
+        }
+      }
+      active.delete(id);
+      if (retry) active.add(id); // Rotate incomplete cleanup behind other jobs.
+    };
+
+    // Terminal cleanup and receipt recovery do not depend on the source being available.
+    const activeJobs = new Map<string, JobRecord>();
+    const terminal: JobRecord[] = [];
+    for (const id of active) {
+      const job = await getJson<JobRecord>(deps.kv, jobKey(id));
+      if (job && ACTIVE_STATUSES.has(job.status)) activeJobs.set(id, job);
+      else if (job?.status === 'done' || job?.status === 'failed') terminal.push(job);
+      else active.delete(id);
+    }
+    for (const job of terminal.slice(0, maxJobs)) await finishTerminal(job);
+    if (terminal.length && maxJobs > 0) await saveActive();
 
     // 1. Discover.
     const changes = await deps.source.listChanges();
     for (const item of changes.items) {
-      const existing = await getJson<JobRecord>(deps.kv, jobKey(item.id));
+      const existing = activeJobs.get(item.id) ?? await getJson<JobRecord>(deps.kv, jobKey(item.id));
       if (existing) {
         // Recover a job saved before a crash left it outside the active set.
-        if (ACTIVE_STATUSES.has(existing.status)) active.add(item.id);
+        if (ACTIVE_STATUSES.has(existing.status)) {
+          active.add(item.id);
+          activeJobs.set(item.id, existing);
+        }
         continue;
       }
       const decision = decideMediaRoute(
@@ -160,6 +199,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         await saveActive();
       }
       await putJson(deps.kv, jobKey(item.id), job);
+      if (job.status === 'queued') activeJobs.set(item.id, job);
       result.discovered += 1;
       log('media.discovered', { item_id: item.id, status: job.status, content_kind: decision.content_kind.value, language: decision.language.value, provider: job.provider_id });
     }
@@ -168,27 +208,21 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
 
     // 2. Advance active jobs, least recently touched first, so stuck jobs
     // cannot starve the rest of the queue.
-    const jobs: JobRecord[] = [];
-    for (const id of active) {
-      const job = await getJson<JobRecord>(deps.kv, jobKey(id));
-      if (job && ACTIVE_STATUSES.has(job.status)) jobs.push(job);
-      else active.delete(id);
-    }
-    jobs.sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+    const jobs = [...activeJobs.values()].sort((a, b) => a.updated_at.localeCompare(b.updated_at));
 
     for (const job of jobs.slice(0, maxJobs)) {
       const id = job.item.id;
       const save = async (patch: Partial<JobRecord>) => {
-        Object.assign(job, patch, { updated_at: now() });
-        await putJson(deps.kv, jobKey(id), job);
+        const updated = { ...job, ...patch, updated_at: now() };
+        await putJson(deps.kv, jobKey(id), updated);
+        Object.assign(job, updated);
       };
       const finalFail = async (reason: string) => {
-        active.delete(id);
-        result.failed += 1;
-        log('media.failed', { item_id: id, status: job.status, reason });
-        await deps.kv.delete(transcriptKey(id));
-        await deps.kv.delete(summaryKey(id));
+        const status = job.status;
         await save({ status: 'failed', attempts: job.attempts + 1, error: reason });
+        result.failed += 1;
+        log('media.failed', { item_id: id, status, reason });
+        await finishTerminal(job);
       };
       const fail = async (reason: string, retryable: boolean, allowFallback = true) => {
         const attempts = job.attempts + 1;
@@ -202,6 +236,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         return finalFail(reason);
       };
       const ageMinutes = (Date.parse(now()) - Date.parse(job.updated_at)) / 60_000;
+      let committedSegments: number | null = null;
 
       try {
         const route = job.decision.summary;
@@ -262,17 +297,20 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
             await deps.kv.put(summaryKey(id), summary);
           }
           await deps.sink.write(job.item, buildOutputs(job.item.name, job.decision, job.provider_id, transcript, summary));
-          await deps.kv.delete(transcriptKey(id));
-          await deps.kv.delete(summaryKey(id));
-          await save({ status: 'done', error: null });
-          active.delete(id);
-          result.done += 1;
-          log('media.done', { item_id: id, provider: job.provider_id, segments: transcript.segments.length });
+          committedSegments = transcript.segments.length;
         }
-        result.advanced += 1;
       } catch (error) {
         await fail(errorSummary(error), isRetryable(error));
+        continue;
       }
+      if (committedSegments !== null) {
+        // A state-store interruption must leave the transcript and cached summary for the next tick.
+        await save({ status: 'done', error: null });
+        result.done += 1;
+        await finishTerminal(job);
+        log('media.done', { item_id: id, provider: job.provider_id, segments: committedSegments });
+      }
+      result.advanced += 1;
     }
 
     await saveActive();

@@ -23,6 +23,7 @@ import type { KeyValueStore, WorkerLog } from '../core/types.js';
 import { deviceCodeLogin, ONEDRIVE_REFRESH_KEY } from '../sources/onedrive.js';
 import { evalCommand, transcribeCommand } from './tools.js';
 import { FileSink } from './local-output.js';
+import { recordOutputReceipt } from './output-receipt.js';
 
 /** JSON-file store for single-instance hosts with a persistent volume. */
 class FileKv implements KeyValueStore {
@@ -37,23 +38,24 @@ class FileKv implements KeyValueStore {
     }
     return this.cache!;
   }
-  private async flush(): Promise<void> {
+  private async flush(values: Record<string, string>): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const temp = `${this.path}.tmp`;
-    await writeFile(temp, JSON.stringify(this.cache), { mode: 0o600 });
+    await writeFile(temp, JSON.stringify(values), { mode: 0o600 });
     await rename(temp, this.path);
     await chmod(this.path, 0o600);
+    this.cache = values;
   }
   async get(key: string) {
     return (await this.load())[key] ?? null;
   }
   async put(key: string, value: string) {
-    (await this.load())[key] = value;
-    await this.flush();
+    await this.flush({ ...await this.load(), [key]: value });
   }
   async delete(key: string) {
-    delete (await this.load())[key];
-    await this.flush();
+    const values = { ...await this.load() };
+    delete values[key];
+    await this.flush(values);
   }
 }
 
@@ -90,10 +92,14 @@ async function main(mode: string): Promise<number> {
     return 1;
   }
   const extraSinks = { file: new FileSink(env.MEDIA_OUTPUT_DIR || 'media-output') };
+  const receiptPath = env.MEDIA_OUTPUT_RECEIPT_PATH;
+  const run = () => runTick({
+    ...buildPipelineDeps({ env, fetch, kv, log, extraSinks }),
+    onOutputCommitted: receiptPath ? at => recordOutputReceipt(receiptPath, at) : undefined,
+  });
 
   if (mode === 'once') {
-    const deps = buildPipelineDeps({ env, fetch, kv, log, extraSinks });
-    log('media.tick', { ...(await runTick(deps)) });
+    log('media.tick', { ...(await run()) });
     return 0;
   }
   if (mode === 'loop') {
@@ -104,8 +110,7 @@ async function main(mode: string): Promise<number> {
     while (!stopping) {
       try {
         // Fresh deps each tick so a rotated access token is never reused past expiry.
-        const deps = buildPipelineDeps({ env, fetch, kv, log, extraSinks });
-        log('media.tick', { ...(await runTick(deps)) });
+        log('media.tick', { ...(await run()) });
       } catch (error) {
         Sentry.captureException(error);
         log('media.tick_failed', { reason: errorSummary(error) });
