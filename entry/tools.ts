@@ -23,6 +23,8 @@ import { buildOutputs } from '../core/pipeline.js';
 import { transcribeAndWait } from '../core/transcribe.js';
 import { createSttAdapter, type WorkerEnv } from '../stt/index.js';
 import { createGatewaySummarizer } from '../summarize/gateway.js';
+import { writeLocalOutputs } from './local-output.js';
+import { recordOutputReceipt } from './output-receipt.js';
 
 export function parseArgs(argv: string[]): Record<string, string | true> {
   const args: Record<string, string | true> = {};
@@ -84,11 +86,14 @@ export async function transcribeCommand(argv: string[], env: WorkerEnv): Promise
     say('summary skipped: AI_GATEWAY_URL / AI_GATEWAY_TOKEN not set');
   }
   const outDir = text(args.out) ?? env.MEDIA_OUTPUT_DIR ?? 'media-output';
-  await mkdir(outDir, { recursive: true });
-  for (const file of buildOutputs(name, decision, providerId, transcript, summary)) {
-    const path = join(outDir, file.name.replace(/[\\/]/g, '_'));
-    await writeFile(path, file.content, 'utf8');
-    say(`wrote ${path}`);
+  const files = buildOutputs(name, decision, providerId, transcript, summary);
+  for (const path of await writeLocalOutputs(outDir, files)) say(`wrote ${path}`);
+  if (env.MEDIA_OUTPUT_RECEIPT_PATH) {
+    try {
+      await recordOutputReceipt(env.MEDIA_OUTPUT_RECEIPT_PATH, new Date().toISOString());
+    } catch {
+      say('media output was written; the private receipt could not be recorded');
+    }
   }
   return 0;
 }

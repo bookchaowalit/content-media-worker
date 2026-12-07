@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import worker from '../entry/cloudflare.js';
+import { recordOutputReceipt } from '../entry/output-receipt.js';
+import { transcribeCommand } from '../entry/tools.js';
 
 // The worker has no inbound path to the AI gateway or the speech-to-text providers:
 // HTTP only answers a health check, and work starts only from the cron trigger.
@@ -50,4 +55,41 @@ test('Node entry reports which variables are missing instead of "unexpected erro
   assert.match(output, /ONEDRIVE_CLIENT_ID is not set/);
   assert.match(output, /AI_GATEWAY_TOKEN is not set/);
   assert.doesNotMatch(output, /unexpected error/);
+});
+
+test('manual transcript output records only a successful full batch in a private receipt file', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'media-receipt-'));
+  const out = join(tmp, 'outputs');
+  const receipt = join(tmp, 'evidence', 'output-receipts.jsonl');
+  const blocker = join(out, 'fixture.transcript.json');
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({
+    language_code: 'eng', text: 'synthetic transcript content', words: [],
+  })) as typeof fetch;
+  try {
+    const argv = ['--url', 'https://example.test/input', '--name', 'fixture.mp4',
+      '--provider', 'elevenlabs-scribe-v2', '--no-summary', '--out', out];
+    const env = { ELEVENLABS_API_KEY: 'fixture-only', MEDIA_OUTPUT_RECEIPT_PATH: receipt };
+    await mkdir(blocker, { recursive: true });
+    await assert.rejects(transcribeCommand(argv, env));
+    await assert.rejects(lstat(receipt), { code: 'ENOENT' });
+    await rm(blocker, { recursive: true });
+
+    assert.equal(await transcribeCommand(argv, env), 0);
+    assert.equal((await lstat(receipt)).mode & 0o777, 0o600);
+    assert.ok((await lstat(join(out, 'fixture.transcript.srt'))).isFile());
+    assert.ok((await lstat(join(out, 'fixture.transcript.json'))).isFile());
+    const record = JSON.parse(await readFile(receipt, 'utf8'));
+    assert.deepEqual(Object.keys(record).sort(), ['completed_at', 'contract']);
+    assert.equal(record.contract, 'solo-empire.media-output-receipt.v1');
+    assert.equal(new Date(record.completed_at).toISOString(), record.completed_at);
+
+    const alias = join(tmp, 'receipt-alias.jsonl');
+    await symlink(receipt, alias);
+    await assert.rejects(recordOutputReceipt(alias, record.completed_at));
+    assert.deepEqual(JSON.parse(await readFile(receipt, 'utf8')), record);
+  } finally {
+    globalThis.fetch = savedFetch;
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

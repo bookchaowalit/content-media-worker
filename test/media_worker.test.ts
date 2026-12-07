@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { configurationProblems, selectKv } from '../core/config.js';
 import { ProviderHttpError, requestJson } from '../core/http.js';
-import { runTick, type JobRecord } from '../core/pipeline.js';
+import { JOB_RECORD_CONTRACT, runTick, type JobRecord } from '../core/pipeline.js';
 import { joinTokens, segmentWords, toSrt } from '../core/transcript.js';
 import type { FetchLike, MediaItem, OutputFile, OutputSink, Transcript } from '../core/types.js';
 import { OneDrive, ONEDRIVE_REFRESH_KEY, toMediaItem } from '../sources/onedrive.js';
@@ -14,6 +14,7 @@ import { normalizeElevenLabs } from '../stt/elevenlabs.js';
 import { normalizeGladia } from '../stt/gladia.js';
 import { normalizeSpeechmatics } from '../stt/speechmatics.js';
 import { createGatewaySummarizer, splitLines } from '../summarize/gateway.js';
+import { decideMediaRoute } from '../vendor/media_router.js';
 
 // Synthetic markers: if any of these leaks into state, logs or outputs, a test fails.
 const SIGNED_URL = 'https://public.dm.files.1drv.com/SIGNED-DOWNLOAD-MARKER-5531/video.mp4';
@@ -140,6 +141,23 @@ const MEETING_ITEM = {
   file: { mimeType: 'video/mp4' }, parentReference: { id: 'P1' }, video: { duration: 3_600_000 },
 };
 
+test('OneDrive confirms file upload with a completed response and a drive item ID', async () => {
+  let upload = () => Response.json({ id: 'pending' }, { status: 202 });
+  const { fetch } = fakeFetch([
+    [/PUT .*\/me\/drive\/items\/P1:/, () => upload()],
+    ...oneDriveHandlers([]),
+  ]);
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const file = { name: 'fixture.transcript.json', content: 'fixture', content_type: 'application/json' };
+  await assert.rejects(drive.writeFile('P1', file), { status: 202, retryable: true });
+  upload = () => Response.json({ id: '' });
+  await assert.rejects(drive.writeFile('P1', file), { status: 200, retryable: true });
+  upload = () => Response.json({ id: 'committed' }, { status: 201 });
+  await drive.writeFile('P1', file);
+});
+
 test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive without storing the signed URL', async () => {
   const smResult = {
     metadata: { transcription_config: { language: 'auto' } },
@@ -232,6 +250,109 @@ test('a rejected provider falls back to the next ranked provider', async () => {
   await runTick(deps); // elevenlabs answers synchronously
   job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
   assert.equal(job.status, 'transcribed');
+});
+
+async function outputJob(kv: MemoryKv) {
+  const item = toMediaItem(MEETING_ITEM)!;
+  const env = { SPEECHMATICS_API_KEY: 'fixture-only' };
+  const decision = decideMediaRoute({ file_name: item.name, folder_path: item.folder_path }, { env });
+  const at = '2026-12-03T03:00:00.000Z';
+  const job: JobRecord = {
+    contract: JOB_RECORD_CONTRACT, item, status: 'transcribed', decision,
+    provider_id: 'speechmatics-enhanced', fallback_provider_ids: [], provider_job_id: null,
+    attempts: 0, error: null, created_at: at, updated_at: at,
+  };
+  await kv.put('jobs:active', JSON.stringify([item.id]));
+  await kv.put(`job:${item.id}`, JSON.stringify(job));
+  await kv.put(`transcript:${item.id}`, JSON.stringify({
+    provider_id: 'speechmatics-enhanced', language: 'th', duration_seconds: 0,
+    text: 'fixture transcript', segments: [],
+  } satisfies Transcript));
+  let writes = 0;
+  let summaries = 0;
+  const reported: string[] = [];
+  const deps = {
+    source: {
+      id: 'fixture', async listChanges() { return { items: [], async commit() {} }; },
+      async mediaUrl() { throw new Error('unexpected provider submission'); },
+    },
+    sink: { id: 'fixture', async write() { writes += 1; } },
+    summarizer: { async summarize() { summaries += 1; return 'fixture summary'; } },
+    kv, env, fetch: async () => { throw new Error('unexpected network call'); },
+    now: () => new Date(at),
+    onOutputCommitted: async (timestamp: string) => { reported.push(timestamp); },
+  };
+  return { deps, at, reported, writes: () => writes, summaries: () => summaries };
+}
+
+test('interrupted terminal state write leaves material for a safe output retry', async () => {
+  let interrupt = true;
+  class InterruptedKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      if (interrupt && key === 'job:V1' && JSON.parse(value).status === 'done') {
+        interrupt = false;
+        throw new Error('fixture state write interrupted');
+      }
+      return super.put(key, value);
+    }
+  }
+  const kv = new InterruptedKv();
+  const fixture = await outputJob(kv);
+  await assert.rejects(runTick(fixture.deps), /state write interrupted/);
+  assert.equal(JSON.parse((await kv.get('job:V1'))!).status, 'transcribed');
+  assert.ok(await kv.get('transcript:V1'));
+  assert.ok(await kv.get('summary:V1'));
+  assert.deepEqual(fixture.reported, []);
+
+  const result = await runTick(fixture.deps);
+  assert.equal(result.done, 1);
+  assert.equal(fixture.writes(), 2);
+  assert.equal(fixture.summaries(), 1);
+  assert.deepEqual(fixture.reported, [fixture.at]);
+  assert.equal(await kv.get('transcript:V1'), null);
+  assert.equal(await kv.get('summary:V1'), null);
+});
+
+test('receipt or cleanup failure after commit stays terminal and retries without rewriting output', async () => {
+  let interrupt = true;
+  class InterruptedKv extends MemoryKv {
+    override async delete(key: string) {
+      if (interrupt && key === 'transcript:V1') {
+        interrupt = false;
+        throw new Error('fixture cleanup interrupted');
+      }
+      return super.delete(key);
+    }
+  }
+  const kv = new InterruptedKv();
+  const fixture = await outputJob(kv);
+  let receiptAttempts = 0;
+  const deps = {
+    ...fixture.deps,
+    onOutputCommitted: async (at: string) => {
+      receiptAttempts += 1;
+      if (receiptAttempts === 1) throw new Error('fixture receipt unavailable');
+      await fixture.deps.onOutputCommitted(at);
+    },
+  };
+  const first = await runTick(deps);
+  assert.deepEqual([first.done, first.failed, first.active], [1, 0, 1]);
+  assert.equal(JSON.parse((await kv.get('job:V1'))!).status, 'done');
+  assert.deepEqual(fixture.reported, []);
+
+  await assert.rejects(runTick({
+    ...deps,
+    source: { ...deps.source, async listChanges() { throw new Error('fixture source unavailable'); } },
+  }), /source unavailable/);
+  assert.deepEqual(fixture.reported, [fixture.at]);
+  assert.equal(await kv.get('transcript:V1'), null);
+  const retry = await runTick(deps);
+  assert.deepEqual([retry.done, retry.failed, retry.active], [0, 0, 0]);
+  assert.equal(fixture.writes(), 1);
+  assert.equal(fixture.summaries(), 1);
+  assert.deepEqual(fixture.reported, [fixture.at]);
+  assert.equal(await kv.get('transcript:V1'), null);
+  assert.equal(await kv.get('summary:V1'), null);
 });
 
 test('long transcripts are summarized chunk by chunk before the final pass', async () => {

@@ -1,4 +1,4 @@
-import { request, requestJson } from '../core/http.js';
+import { ProviderHttpError, request, requestJson } from '../core/http.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -147,12 +147,25 @@ export class OneDrive implements MediaSource {
   /** Simple upload (< 4 MB) next to the source file. */
   async writeFile(parentId: string, file: OutputFile): Promise<void> {
     const url = `${GRAPH}/me/drive/items/${encodeURIComponent(parentId)}:/${encodeURIComponent(file.name)}:/content`;
-    await request(
+    const response = await request(
       this.options.fetch,
       url,
-      { method: 'PUT', headers: { Authorization: `Bearer ${await this.token()}`, 'Content-Type': file.content_type }, body: file.content },
+      {
+        method: 'PUT',
+        redirect: 'manual',
+        headers: { Authorization: `Bearer ${await this.token()}`, 'Content-Type': file.content_type },
+        body: file.content,
+      },
       { label: 'microsoft-graph' },
     );
+    if (response.status !== 200 && response.status !== 201) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ProviderHttpError('microsoft-graph', response.status, true);
+    }
+    const item: unknown = await response.json().catch(() => null);
+    if (!item || typeof item !== 'object' || !('id' in item) || typeof item.id !== 'string' || !item.id.trim()) {
+      throw new ProviderHttpError('microsoft-graph', response.status, true);
+    }
   }
 }
 
