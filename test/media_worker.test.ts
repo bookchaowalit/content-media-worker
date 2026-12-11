@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { configurationProblems, selectKv } from '../core/config.js';
-import { ProviderHttpError, requestJson } from '../core/http.js';
+import { errorSummary, isRetryable, ProviderHttpError, requestJson } from '../core/http.js';
 import { JOB_RECORD_CONTRACT, runTick, type JobRecord } from '../core/pipeline.js';
 import { joinTokens, segmentWords, toSrt } from '../core/transcript.js';
 import type { FetchLike, MediaItem, OutputFile, OutputSink, Transcript } from '../core/types.js';
@@ -14,6 +14,7 @@ import { normalizeElevenLabs } from '../stt/elevenlabs.js';
 import { normalizeGladia } from '../stt/gladia.js';
 import { normalizeSpeechmatics } from '../stt/speechmatics.js';
 import { createGatewaySummarizer, splitLines } from '../summarize/gateway.js';
+import { GatewayError } from '@empire/platform-sdk';
 import { decideMediaRoute } from '../vendor/media_router.js';
 
 // Synthetic markers: if any of these leaks into state, logs or outputs, a test fails.
@@ -172,7 +173,7 @@ test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive w
     [/POST https:\/\/asr\.api\.speechmatics\.com\/v2\/jobs$/, () => ({ id: 'SMJOB' })],
     [/GET .*\/v2\/jobs\/SMJOB\/transcript/, () => smResult],
     [/GET .*\/v2\/jobs\/SMJOB$/, () => ({ job: { status: ++polls > 1 ? 'done' : 'running', duration: 3600 } })],
-    [/POST https:\/\/gateway\.test\/api\/ai\/generate/, () => ({ content: '## สรุปภาพรวม\nคุยเรื่องงาน [00:00:00]' })],
+    [/POST https:\/\/gateway\.test\/api\/ai\/generate/, () => ({ status: 'success', content: '## สรุปภาพรวม\nคุยเรื่องงาน [00:00:00]' })],
   ]);
   const kv = new MemoryKv();
   await kv.put(ONEDRIVE_REFRESH_KEY, 'initial-refresh');
@@ -359,7 +360,7 @@ test('long transcripts are summarized chunk by chunk before the final pass', asy
   const prompts: string[] = [];
   const { fetch } = fakeFetch([[/api\/ai\/generate/, call => {
     prompts.push((call.body as any).prompt_version);
-    return { content: 'โน้ต' };
+    return { status: 'success', content: 'โน้ต' };
   }]]);
   const segments = Array.from({ length: 40 }, (_, index) => ({ start: index * 10, end: index * 10 + 9, speaker: 'S1', text: 'ข้อความยาว'.repeat(10) }));
   const transcript: Transcript = { provider_id: 'x', language: 'th', duration_seconds: 400, text: '', segments };
@@ -457,4 +458,27 @@ test('eval results become own_eval and change the routed provider', async () => 
   assert.equal(decision.stt?.selected_by, 'own_eval');
 
   assert.deepEqual(parseArgs(['--url', 'u', '--write', '--name', 'a b.mp4']), { url: 'u', write: true, name: 'a b.mp4' });
+});
+
+test('gateway errors from the shared SDK keep the old retry rules and leak no body text', async () => {
+  const request = { profile: 'meeting-minutes', gateway_route: 'r', prompt_version: 'v1', gateway_profile: 'quality', file_name: 'a.mp4', transcript: { provider_id: 'x', language: 'th', duration_seconds: 1, text: '', segments: [{ start: 0, end: 1, speaker: 'S1', text: 'สวัสดี' }] } } as const;
+  const failWith = async (response: () => Response | Promise<Response>) => {
+    const summarizer = createGatewaySummarizer({ baseUrl: 'https://gateway.test', token: 't', fetch: async () => response() });
+    return summarizer.summarize(request as any).then(() => assert.fail('should fail'), (error: unknown) => error);
+  };
+  const busy = await failWith(() => new Response('{"error":"SECRET-BODY-MARKER"}', { status: 503 }));
+  assert.ok(busy instanceof ProviderHttpError);
+  assert.equal(isRetryable(busy), true);
+  assert.equal(errorSummary(busy), 'ai-gateway request failed with HTTP 503');
+  const rejected = await failWith(() => new Response('{"error":"bad"}', { status: 400 }));
+  assert.equal(isRetryable(rejected), false);
+  const down = await failWith(() => Promise.reject(new TypeError('connect failed')));
+  assert.equal(isRetryable(down), true);
+  assert.equal(errorSummary(down), 'ai-gateway request failed with HTTP 0');
+  const redirected = await failWith(() => new Response(null, { status: 302, headers: { location: 'https://elsewhere.test/' } }));
+  assert.equal(isRetryable(redirected), false);
+  assert.ok(!(busy instanceof GatewayError));
+  const overBudget = await failWith(() => Response.json({ run_id: 'r', status: 'budget_exceeded', content: null }));
+  assert.equal(errorSummary(overBudget), 'ai-gateway request failed with HTTP 200');
+  assert.equal(isRetryable(overBudget), false);
 });

@@ -6,6 +6,10 @@
 
 FROM node:22-slim AS build
 WORKDIR /build
+# git: npm fetches @empire/platform-sdk from GitHub and builds it. Build stage only.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . ./
