@@ -173,7 +173,7 @@ test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive w
     [/POST https:\/\/asr\.api\.speechmatics\.com\/v2\/jobs$/, () => ({ id: 'SMJOB' })],
     [/GET .*\/v2\/jobs\/SMJOB\/transcript/, () => smResult],
     [/GET .*\/v2\/jobs\/SMJOB$/, () => ({ job: { status: ++polls > 1 ? 'done' : 'running', duration: 3600 } })],
-    [/POST https:\/\/gateway\.test\/api\/ai\/generate/, () => ({ content: '## สรุปภาพรวม\nคุยเรื่องงาน [00:00:00]' })],
+    [/POST https:\/\/gateway\.test\/api\/ai\/generate/, () => ({ status: 'success', content: '## สรุปภาพรวม\nคุยเรื่องงาน [00:00:00]' })],
   ]);
   const kv = new MemoryKv();
   await kv.put(ONEDRIVE_REFRESH_KEY, 'initial-refresh');
@@ -360,7 +360,7 @@ test('long transcripts are summarized chunk by chunk before the final pass', asy
   const prompts: string[] = [];
   const { fetch } = fakeFetch([[/api\/ai\/generate/, call => {
     prompts.push((call.body as any).prompt_version);
-    return { content: 'โน้ต' };
+    return { status: 'success', content: 'โน้ต' };
   }]]);
   const segments = Array.from({ length: 40 }, (_, index) => ({ start: index * 10, end: index * 10 + 9, speaker: 'S1', text: 'ข้อความยาว'.repeat(10) }));
   const transcript: Transcript = { provider_id: 'x', language: 'th', duration_seconds: 400, text: '', segments };
@@ -478,4 +478,7 @@ test('gateway errors from the shared SDK keep the old retry rules and leak no bo
   const redirected = await failWith(() => new Response(null, { status: 302, headers: { location: 'https://elsewhere.test/' } }));
   assert.equal(isRetryable(redirected), false);
   assert.ok(!(busy instanceof GatewayError));
+  const overBudget = await failWith(() => Response.json({ run_id: 'r', status: 'budget_exceeded', content: null }));
+  assert.equal(errorSummary(overBudget), 'ai-gateway request failed with HTTP 200');
+  assert.equal(isRetryable(overBudget), false);
 });

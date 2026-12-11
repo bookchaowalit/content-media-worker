@@ -59,8 +59,9 @@ export function createGatewaySummarizer(options: GatewaySummarizerOptions): Summ
   });
 
   async function generate(request: SummaryRequest, promptVersion: string, system: string, user: string): Promise<string> {
+    let body;
     try {
-      const body = await gateway.generate({
+      body = await gateway.generate({
         route: request.gateway_route,
         prompt_version: promptVersion,
         // Passed through as before; the gateway checks the value.
@@ -73,10 +74,12 @@ export function createGatewaySummarizer(options: GatewaySummarizerOptions): Summ
           { role: 'user', content: user },
         ],
       });
-      return body.content as string;
     } catch (error) {
       throw toProviderError(error);
     }
+    // budget_exceeded (or no text) is not a summary: fail the step instead of writing an empty file.
+    if (body.status !== 'success' || typeof body.content !== 'string') throw new ProviderHttpError('ai-gateway', 200, false);
+    return body.content;
   }
 
   return {
