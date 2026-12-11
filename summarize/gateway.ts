@@ -1,4 +1,5 @@
-import { requestJson } from '../core/http.js';
+import { AiGateway, GatewayError, type AiProfile } from '@empire/platform-sdk';
+import { ProviderHttpError, ProviderTimeoutError } from '../core/http.js';
 import { toTimestampedText } from '../core/transcript.js';
 import type { FetchLike, Summarizer, SummaryRequest } from '../core/types.js';
 import { CHUNK_NOTES_PROMPT, PROFILE_PROMPTS } from './prompts.js';
@@ -34,35 +35,48 @@ export function splitLines(text: string, maxChars: number): string[] {
  * Thai-first policy are owned by the gateway, not by this worker. Long
  * transcripts are reduced chunk by chunk into notes before the final pass.
  */
+/**
+ * The SDK's GatewayError keeps the gateway's own error text; this worker's
+ * errors carry only the label and HTTP status (see core/http.ts), so map it back.
+ */
+export function toProviderError(error: unknown): unknown {
+  if (!(error instanceof GatewayError)) return error;
+  if (error.code === 'timeout') return new ProviderTimeoutError('ai-gateway');
+  return new ProviderHttpError('ai-gateway', error.status, error.retryable);
+}
+
 export function createGatewaySummarizer(options: GatewaySummarizerOptions): Summarizer {
-  const base = options.baseUrl.replace(/\/$/, '');
   const chunkChars = options.chunkChars ?? 24_000;
   const tokenBudget = options.tokenBudget ?? 16_384;
   const maxOutputTokens = options.maxOutputTokens ?? 4_096;
 
+  const gateway = new AiGateway({
+    baseUrl: options.baseUrl,
+    token: options.token,
+    timeoutMs: options.timeoutMs ?? 180_000,
+    // Called without a receiver, as Workers requires for fetch.
+    fetch: ((input, init) => options.fetch(String(input), init)) as typeof fetch,
+  });
+
   async function generate(request: SummaryRequest, promptVersion: string, system: string, user: string): Promise<string> {
-    const body = await requestJson<{ content: string }>(
-      options.fetch,
-      `${base}/api/ai/generate`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${options.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          route: request.gateway_route,
-          prompt_version: promptVersion,
-          profile: request.gateway_profile,
-          privacy_class: 'internal',
-          token_budget: tokenBudget,
-          max_output_tokens: maxOutputTokens,
-          messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: user },
-          ],
-        }),
-      },
-      { label: 'ai-gateway', timeoutMs: options.timeoutMs ?? 180_000 },
-    );
-    return body.content;
+    try {
+      const body = await gateway.generate({
+        route: request.gateway_route,
+        prompt_version: promptVersion,
+        // Passed through as before; the gateway checks the value.
+        profile: request.gateway_profile as AiProfile,
+        privacy_class: 'internal',
+        token_budget: tokenBudget,
+        max_output_tokens: maxOutputTokens,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      });
+      return body.content as string;
+    } catch (error) {
+      throw toProviderError(error);
+    }
   }
 
   return {

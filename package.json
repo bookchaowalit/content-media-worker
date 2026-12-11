@@ -21,6 +21,7 @@
     "typescript": "7.0.2"
   },
   "dependencies": {
+    "@empire/platform-sdk": "github:bookchaowalit-backend/platform-sdk-ts#c81e07dac3a0650362bf0c393c228b1e167c9cc5",
     "@sentry/node": "11.8.0"
   },
   "overrides": {
