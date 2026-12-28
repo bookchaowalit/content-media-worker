@@ -1,11 +1,10 @@
-import { ProviderHttpError, ProviderTimeoutError, request, requestJson } from '../core/http.js';
+import { isRetryable, ProviderHttpError, request, requestJson } from '../core/http.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const SCOPE = 'Files.ReadWrite offline_access';
 export const ONEDRIVE_REFRESH_KEY = 'onedrive:refresh_token';
 const DELTA_KEY = 'onedrive:delta_link';
-const DEFERRED_KEY = 'onedrive:deferred_items';
 const MEDIA_MIME = /^(video|audio)\//i;
 
 export interface OneDriveOptions {
@@ -103,7 +102,9 @@ export class OneDrive implements MediaSource {
   }
 
   async listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }> {
+    // Cursor and deferred items share one value, so an eventually consistent store cannot split them.
     const saved = await this.options.kv.get(DELTA_KEY);
+    const checkpoint: { link?: string; deferred?: MediaItem[] } = saved?.startsWith('{') ? JSON.parse(saved) : { link: saved ?? undefined };
     const folder = `/me/drive/root:${encodePath(this.options.rootPath)}:/delta`;
     if (!saved && !this.options.backfill) {
       // First run: start from "now" so existing videos are not transcribed.
@@ -113,13 +114,14 @@ export class OneDrive implements MediaSource {
     }
     // Items whose folder could not be confirmed earlier; the cursor has already passed them.
     const found = new Map<string, MediaItem>();
-    for (const media of JSON.parse((await this.options.kv.get(DEFERRED_KEY)) || '[]') as MediaItem[]) found.set(media.id, media);
+    for (const media of checkpoint.deferred ?? []) found.set(media.id, media);
     const unresolved = new Set(found.keys());
-    let next: string | undefined = saved || folder;
+    let next: string | undefined = checkpoint.link || folder;
     let deltaLink: string | undefined;
     // Delta responses omit parentReference.path, but routing depends on the
     // folder (Meetings / Edit / Content), so resolve each parent once per run.
-    const folderPaths = new Map<string, string>();
+    // Failures are remembered too: null is unconfirmed, 'gone' is deleted.
+    const folderPaths = new Map<string, string | null>();
     for (let page = 0; next && page < 50; page += 1) {
       const body: { value?: DriveItem[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await this.graph(next);
       for (const item of body.value || []) {
@@ -138,24 +140,29 @@ export class OneDrive implements MediaSource {
     const deferred: MediaItem[] = [];
     for (const media of found.values()) {
       if (unresolved.has(media.id)) {
-        try {
-          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
-        } catch (error) {
-          // The folder is gone: delta reports the file again if it still exists.
-          if (error instanceof ProviderHttpError && error.status === 404) continue;
-          if (error instanceof ProviderHttpError || error instanceof ProviderTimeoutError) throw error;
-          // Incomplete metadata for one folder must not stop the others.
+        if (!folderPaths.has(media.parent_id)) {
+          try {
+            folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
+          } catch (error) {
+            // Expired sign-in, throttling and outages affect every folder: retry the whole tick.
+            if (isRetryable(error) || (error instanceof ProviderHttpError && error.status === 401)) throw error;
+            folderPaths.set(media.parent_id, error instanceof ProviderHttpError && error.status === 404 ? 'gone' : null);
+          }
+        }
+        const path = folderPaths.get(media.parent_id)!;
+        // The folder is gone: delta reports the file again if it still exists.
+        if (path === 'gone') continue;
+        // One unreadable folder must not stop the others.
+        if (path === null) {
           deferred.push(media);
           continue;
         }
-        media.folder_path = folderPaths.get(media.parent_id)!;
+        media.folder_path = path;
       }
       items.push(media);
     }
     const commit = async () => {
-      // Deferred items first: a crash before the cursor write only repeats them.
-      await this.options.kv.put(DEFERRED_KEY, JSON.stringify(deferred));
-      if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink);
+      await this.options.kv.put(DELTA_KEY, JSON.stringify({ link: deltaLink ?? checkpoint.link, deferred }));
     };
     return { items, commit };
   }
@@ -174,7 +181,12 @@ export class OneDrive implements MediaSource {
     const current = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(item.id)}?$select=id,name,parentReference`);
     const parentId = current.parentReference?.id;
     if (!current.name || !parentId) throw new Error('OneDrive returned no current location');
-    return { ...item, name: current.name, parent_id: parentId, folder_path: await this.folderPath(parentId) };
+    const folderPath = await this.folderPath(parentId).catch((error: unknown) => {
+      // A 404 from this method means the file is deleted; a missing folder does not.
+      if (error instanceof ProviderHttpError && error.status === 404) throw new Error('OneDrive returned no current location');
+      throw error;
+    });
+    return { ...item, name: current.name, parent_id: parentId, folder_path: folderPath };
   }
 
   async mediaUrl(item: MediaItem): Promise<string> {

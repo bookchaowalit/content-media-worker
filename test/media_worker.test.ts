@@ -369,6 +369,42 @@ test('OneDrive defers an item with an unconfirmed folder without stopping the ot
   assert.deepEqual((await drive.listChanges()).items, []);
 });
 
+test('OneDrive looks up a forbidden folder once per tick and keeps its items', async () => {
+  const file = (id: string, parent: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: parent } });
+  const fixture = fakeFetch(oneDriveHandlers([file('a', 'P9'), file('b', 'P9'), file('V1', 'P1')]));
+  let lookups = 0;
+  const fetch: typeof fixture.fetch = async (url, init) => {
+    if (!/\/items\/P9\?/.test(url)) return fixture.fetch(url, init);
+    lookups += 1;
+    return new Response(null, { status: 403 });
+  };
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const first = await drive.listChanges();
+  assert.deepEqual([first.items.map(item => item.id), lookups], [['V1'], 1]);
+  await first.commit();
+  assert.deepEqual((await drive.listChanges()).items, []);
+  assert.equal(lookups, 2);
+  const checkpoint = JSON.parse((await kv.get('onedrive:delta_link'))!);
+  assert.match(checkpoint.link, /CURSOR2/);
+  assert.deepEqual(checkpoint.deferred.map((item: MediaItem) => item.id), ['a', 'b']);
+});
+
+test('OneDrive does not report a file as deleted when only its folder is missing', async () => {
+  const fixture = fakeFetch([
+    [/GET .*\/me\/drive\/items\/F1\?/, () => ({ id: 'F1', name: 'new.mp4', parentReference: { id: 'P9' } })],
+    ...oneDriveHandlers([]),
+  ]);
+  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/P9\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const item: MediaItem = { id: 'F1', name: 'old.mp4', parent_id: 'P0', folder_path: '/Old', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 1 };
+  await assert.rejects(drive.currentItem(item), /no current location/);
+});
+
 test('OneDrive resolves the current folder and keeps percent signs in folder names', async () => {
   let folder = { id: 'P9', name: 'A%20B', parentReference: { path: '/drive/root:/My%20Files' } };
   const { fetch } = fakeFetch([
