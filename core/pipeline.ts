@@ -152,7 +152,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
     for (const id of active) {
       const job = await getJson<JobRecord>(deps.kv, jobKey(id));
       if (job && ACTIVE_STATUSES.has(job.status)) activeJobs.set(id, job);
-      else if (job?.status === 'done' || job?.status === 'failed') terminal.push(job);
+      else if (job?.status === 'done' || job?.status === 'failed' || job?.status === 'blocked') terminal.push(job);
       else active.delete(id);
     }
     for (const job of terminal.slice(0, maxJobs)) await finishTerminal(job);
@@ -165,6 +165,9 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
       if (existing) {
         // Recover a job saved before a crash left it outside the active set.
         if (ACTIVE_STATUSES.has(existing.status)) {
+          // A moved or renamed file must be judged by where it is now.
+          existing.item = item;
+          await putJson(deps.kv, jobKey(item.id), existing);
           active.add(item.id);
           activeJobs.set(item.id, existing);
         }
@@ -250,16 +253,18 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           if (ageMinutes < SUBMITTING_GRACE_MINUTES) continue;
           await save({ status: 'queued' });
         }
-        if (job.status === 'queued') {
-          // Check again before anything leaves: the job may predate this rule or a stricter setting.
+        if (job.status === 'queued' || job.status === 'transcribed') {
+          // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
           if (!registry.policy.external_privacy_classes.includes(privacyClass)) {
-            const reason = `privacy_class ${privacyClass} may not leave for an external transcription provider`;
+            const reason = `privacy_class ${privacyClass} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
             await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
-            active.delete(id);
             log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
+            await finishTerminal(job);
             continue;
           }
+        }
+        if (job.status === 'queued') {
           const providerId = job.provider_id!;
           const provider = registry.providers[providerId];
           const stt = sttFor(providerId);

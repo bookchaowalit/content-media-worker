@@ -315,6 +315,45 @@ test('a job queued before the privacy rule is blocked instead of submitted', asy
   assert.match((await job('old')).error!, /privacy_class private/);
 });
 
+test('a queued file moved to a restricted folder is blocked by its new folder', async () => {
+  const setting = '/Transcribe/Content=public;/Transcribe/Private=restricted';
+  const { submitted, job } = await privacyTick([{ id: 'moved', folder_path: '/Transcribe/Private' }], setting, async kv => {
+    const item: MediaItem = { id: 'moved', name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe/Content', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600 };
+    const at = '2026-12-03T03:00:00.000Z';
+    await kv.put('jobs:active', JSON.stringify([item.id]));
+    await kv.put('job:moved', JSON.stringify({
+      contract: JOB_RECORD_CONTRACT, item, status: 'queued', decision: decideMediaRoute({ file_name: item.name }, { env: { SPEECHMATICS_API_KEY: 'k' } }),
+      provider_id: 'speechmatics-enhanced', fallback_provider_ids: [], provider_job_id: null, attempts: 0, error: null, created_at: at, updated_at: at,
+    } satisfies JobRecord));
+  });
+  assert.deepEqual(submitted, []);
+  assert.equal((await job('moved')).status, 'blocked');
+  assert.equal((await job('moved')).item.folder_path, '/Transcribe/Private');
+});
+
+test('a transcribed job under a stricter setting is not summarized and its transcript is purged, with cleanup retry', async () => {
+  let interrupt = true;
+  class InterruptedKv extends MemoryKv {
+    override async delete(key: string) {
+      if (interrupt && key === 'transcript:V1') {
+        interrupt = false;
+        throw new Error('fixture cleanup interrupted');
+      }
+      return super.delete(key);
+    }
+  }
+  const kv = new InterruptedKv();
+  const fixture = await outputJob(kv);
+  const deps = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') };
+  await runTick(deps);
+  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.equal(job.status, 'blocked');
+  assert.equal(job.error, 'privacy_class private may not leave for an external summary provider');
+  await runTick(deps);
+  assert.equal(await kv.get('transcript:V1'), null);
+  assert.deepEqual([fixture.summaries(), fixture.writes(), fixture.reported.length], [0, 0, 0]);
+});
+
 test('an invalid privacy setting is reported by name only', () => {
   const env = { ONEDRIVE_CLIENT_ID: 'c', AI_GATEWAY_URL: 'u', AI_GATEWAY_TOKEN: 't' };
   for (const bad of ['/A=open', 'A=public', '/A', '=public', '/A=public;/a/=private']) {
