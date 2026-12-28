@@ -20,4 +20,6 @@ id = "<kv-namespace-id>"
 [vars]
 AI_GATEWAY_URL = "https://<solo-ai-gateway-host>"
 ONEDRIVE_ROOT_PATH = "/Transcribe"
+# Optional, see README:
+# MEDIA_PRIVACY_FOLDERS = "/Transcribe/Content=public;/Transcribe/Edit=internal"
 MEDIA_SINK = "onedrive"

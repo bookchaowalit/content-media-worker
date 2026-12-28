@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { configurationProblems, selectKv } from '../core/config.js';
 import { errorSummary, isRetryable, ProviderHttpError, requestJson } from '../core/http.js';
 import { JOB_RECORD_CONTRACT, runTick, type JobRecord } from '../core/pipeline.js';
+import { parsePrivacyFolders } from '../core/privacy.js';
 import { joinTokens, segmentWords, toSrt } from '../core/transcript.js';
 import type { FetchLike, MediaItem, OutputFile, OutputSink, Transcript } from '../core/types.js';
 import { OneDrive, ONEDRIVE_REFRESH_KEY, toMediaItem } from '../sources/onedrive.js';
@@ -224,6 +225,102 @@ test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive w
   assert.match((await kv.get(ONEDRIVE_REFRESH_KEY))!, /^rotated-/);
   const everything = JSON.stringify([...kv.data.entries()]) + logs.join('\n') + JSON.stringify(written);
   for (const marker of ['SIGNED-DOWNLOAD-MARKER', GATEWAY_TOKEN, PROVIDER_KEY]) assert.equal(everything.includes(marker), false, marker);
+});
+
+async function privacyTick(items: Array<Partial<MediaItem> & { id: string }>, setting?: string, seed?: (kv: MemoryKv) => Promise<void>) {
+  const submitted: string[] = [];
+  const logs: Array<Record<string, unknown>> = [];
+  const kv = new MemoryKv();
+  await seed?.(kv);
+  const result = await runTick({
+    source: {
+      id: 'fixture',
+      async listChanges() {
+        return { items: items.map(item => ({ name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600, ...item })), async commit() {} };
+      },
+      async mediaUrl(item) { return `https://media.test/${item.id}`; },
+    },
+    sink: { id: 'noop', async write() {} },
+    summarizer: { summarize: async () => 'summary' },
+    kv, env: { SPEECHMATICS_API_KEY: 'k' },
+    fetch: async () => { throw new Error('unexpected network call'); },
+    log: (event, fields = {}) => logs.push({ event, ...fields }),
+    maxJobsPerTick: 50,
+    privacyFolders: parsePrivacyFolders(setting),
+    sttFactory: id => ({
+      id,
+      async submit(request) { submitted.push(request.mediaUrl.split('/').pop()!); return { kind: 'job', jobId: 'J' }; },
+      async poll() { return { state: 'pending' }; },
+    }),
+  });
+  const job = async (id: string) => JSON.parse((await kv.get(`job:${id}`))!) as JobRecord;
+  return { result, submitted, logs, job };
+}
+
+test('an unmapped file is private and is blocked before any provider call', async () => {
+  const { result, submitted, logs, job } = await privacyTick([
+    { id: 'plain' },
+    { id: 'clip', folder_path: '/Transcribe/Content' },
+    { id: 'long', duration_seconds: 7200 }, // only guessed to be a meeting
+  ]);
+  assert.deepEqual(submitted, []);
+  assert.equal(result.active, 0);
+  for (const id of ['plain', 'clip', 'long']) {
+    const record = await job(id);
+    assert.equal(record.status, 'blocked');
+    assert.equal(record.error, 'privacy_class private may not leave for an external transcription provider');
+    assert.equal(record.provider_id, null);
+  }
+  assert.equal(logs[0].privacy_class, 'private');
+  assert.match(String(logs[0].reason), /privacy_class private/);
+});
+
+test('a mapped folder sets the class for its subfolders; the closest folder wins', async () => {
+  const { submitted, job } = await privacyTick([
+    { id: 'mapped', folder_path: '/transcribe/content/2026' },
+    { id: 'sibling', folder_path: '/Transcribe/Content-drafts' },
+    { id: 'nested', folder_path: '/Transcribe/Content/Family' },
+    { id: 'hr', folder_path: '/Transcribe/Meetings/HR', name: 'Weekly meeting.mp4' },
+  ], '/Transcribe/Content/=public; /Transcribe/Content/Family=private;/Transcribe/Meetings/HR=restricted');
+  assert.deepEqual(submitted, ['mapped']);
+  assert.equal((await job('mapped')).status, 'submitted');
+  for (const id of ['sibling', 'nested', 'hr']) assert.equal((await job(id)).status, 'blocked');
+  assert.match((await job('hr')).error!, /privacy_class restricted/);
+});
+
+test('recognized meetings are still sent without any privacy setting', async () => {
+  const { submitted, logs } = await privacyTick([
+    { id: 'folder', folder_path: '/Transcribe/Meetings' },
+    { id: 'tag', name: 'x [meeting].mp4' },
+    { id: 'name', name: 'Weekly sync.mp4' },
+  ]);
+  assert.deepEqual(submitted.sort(), ['folder', 'name', 'tag']);
+  assert.ok(logs.filter(entry => entry.event === 'media.discovered').every(entry => entry.privacy_class === 'internal'));
+});
+
+test('a job queued before the privacy rule is blocked instead of submitted', async () => {
+  const item: MediaItem = { id: 'old', name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600 };
+  const { result, submitted, job } = await privacyTick([], undefined, async kv => {
+    const decision = decideMediaRoute({ file_name: item.name }, { env: { SPEECHMATICS_API_KEY: 'k' } });
+    const at = '2026-12-03T03:00:00.000Z';
+    await kv.put('jobs:active', JSON.stringify([item.id]));
+    await kv.put('job:old', JSON.stringify({
+      contract: JOB_RECORD_CONTRACT, item, status: 'queued', decision, provider_id: 'speechmatics-enhanced',
+      fallback_provider_ids: [], provider_job_id: null, attempts: 0, error: null, created_at: at, updated_at: at,
+    } satisfies JobRecord));
+  });
+  assert.deepEqual(submitted, []);
+  assert.equal(result.active, 0);
+  assert.equal((await job('old')).status, 'blocked');
+  assert.match((await job('old')).error!, /privacy_class private/);
+});
+
+test('an invalid privacy setting is reported by name only', () => {
+  const env = { ONEDRIVE_CLIENT_ID: 'c', AI_GATEWAY_URL: 'u', AI_GATEWAY_TOKEN: 't' };
+  for (const bad of ['/A=open', 'A=public', '/A', '=public', '/A=public;/a/=private']) {
+    assert.deepEqual(configurationProblems({ ...env, MEDIA_PRIVACY_FOLDERS: bad }), ['MEDIA_PRIVACY_FOLDERS is invalid'], bad);
+  }
+  assert.deepEqual(configurationProblems({ ...env, MEDIA_PRIVACY_FOLDERS: '/A=b=public;/=internal;' }), []);
 });
 
 test('a rejected provider falls back to the next ranked provider', async () => {

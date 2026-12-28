@@ -2,6 +2,7 @@ import { decideMediaRoute, DEFAULT_MEDIA_ROUTING_REGISTRY, type MediaRouteDecisi
 import { getJson, putJson } from '../state/kv.js';
 import { createSttAdapter, type WorkerEnv } from '../stt/index.js';
 import { errorSummary, isRetryable } from './http.js';
+import { privacyClassFor, type PrivacyFolders } from './privacy.js';
 import { toSrt } from './transcript.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink, SttAdapter, Summarizer, Transcript, WorkerLog } from './types.js';
 
@@ -38,6 +39,8 @@ export interface PipelineDeps {
   env: WorkerEnv;
   fetch: FetchLike;
   registry?: MediaRoutingRegistry;
+  /** Folder → privacy class; an unmapped file is private unless it is a recognized meeting. */
+  privacyFolders?: PrivacyFolders;
   log?: WorkerLog;
   now?: () => Date;
   maxJobsPerTick?: number;
@@ -167,8 +170,9 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         }
         continue;
       }
+      const privacyClass = privacyClassFor(item, registry, deps.privacyFolders);
       const decision = decideMediaRoute(
-        { file_name: item.name, folder_path: item.folder_path, mime_type: item.mime_type, duration_seconds: item.duration_seconds ?? undefined },
+        { file_name: item.name, folder_path: item.folder_path, mime_type: item.mime_type, duration_seconds: item.duration_seconds ?? undefined, privacy_class: privacyClass },
         { registry, env: deps.env },
       );
       const fallbacks = decision.stt?.skipped.filter(entry => entry.reason.startsWith('ranked below')).map(entry => entry.provider_id) ?? [];
@@ -201,7 +205,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
       await putJson(deps.kv, jobKey(item.id), job);
       if (job.status === 'queued') activeJobs.set(item.id, job);
       result.discovered += 1;
-      log('media.discovered', { item_id: item.id, status: job.status, content_kind: decision.content_kind.value, language: decision.language.value, provider: job.provider_id });
+      log('media.discovered', { item_id: item.id, status: job.status, content_kind: decision.content_kind.value, language: decision.language.value, privacy_class: privacyClass, provider: job.provider_id, reason: job.error });
     }
     await saveActive();
     await changes.commit();
@@ -247,6 +251,15 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           await save({ status: 'queued' });
         }
         if (job.status === 'queued') {
+          // Check again before anything leaves: the job may predate this rule or a stricter setting.
+          const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
+          if (!registry.policy.external_privacy_classes.includes(privacyClass)) {
+            const reason = `privacy_class ${privacyClass} may not leave for an external transcription provider`;
+            await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
+            active.delete(id);
+            log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
+            continue;
+          }
           const providerId = job.provider_id!;
           const provider = registry.providers[providerId];
           const stt = sttFor(providerId);

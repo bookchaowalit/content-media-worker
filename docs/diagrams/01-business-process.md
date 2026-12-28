@@ -11,8 +11,9 @@ flowchart TD
   TRIG["Node loop ทุก MEDIA_POLL_INTERVAL_SECONDS (300 s) หรือ Cloudflare cron"] --> LOCK{"tick lock ว่าง? (900 s)"}
   LOCK -->|no| SKIP["skip tick"]
   LOCK -->|yes| SRC["sources/onedrive.ts: Microsoft Graph delta ของโฟลเดอร์ /Transcribe"]
-  SRC --> ROUTE["vendor/media_router.ts: ประเภทเนื้อหา, ภาษา, STT provider ที่มี key"]
-  ROUTE -->|ไม่มี route| BLOCKED["job blocked"]
+  SRC --> PRIV["core/privacy.ts: privacy_class จาก MEDIA_PRIVACY_FOLDERS, ประชุม = internal, อื่น ๆ = private"]
+  PRIV --> ROUTE["vendor/media_router.ts: ประเภทเนื้อหา, ภาษา, STT provider ที่มี key"]
+  ROUTE -->|"ไม่มี route หรือไฟล์ private / restricted"| BLOCKED["job blocked"]
   ROUTE --> QUEUED["job queued ใน state store (Upstash Redis / Cloudflare KV / JSON file)"]
   QUEUED --> PICK["เลือก active jobs ที่เก่าสุดก่อน ไม่เกิน MEDIA_MAX_JOBS_PER_TICK"]
   PICK --> SUBMIT["stt/*: ส่งไฟล์ไป STT provider (submitting → submitted)"]

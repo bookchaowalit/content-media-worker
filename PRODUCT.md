@@ -15,6 +15,7 @@ timestamped transcript and a Thai summary without keeping a laptop running. Ther
 | Capability | Detail |
 |---|---|
 | OneDrive source | polls a folder (`ONEDRIVE_ROOT_PATH`, default `/Transcribe`) through Microsoft Graph delta; device-code login stores a rotating refresh token in the state store |
+| Privacy class | every discovered file gets one: closest folder in `MEDIA_PRIVACY_FOLDERS`, else `internal` for a recognized meeting, else `private`; `private` and `restricted` files end as `blocked` and are not sent to a provider (`core/privacy.ts`) |
 | Speech-to-text | adapters for Speechmatics, Azure Speech batch, ElevenLabs Scribe v2, Gladia, AssemblyAI and Deepgram Nova-3 (`stt/`); the provider is chosen per language from `vendor/media-transcription-routing.json` and only among providers whose key is set |
 | Summary | calls the owner's AI gateway (`AI_GATEWAY_URL` + `AI_GATEWAY_TOKEN`, `POST /api/ai/generate`); long transcripts are reduced chunk by chunk first |
 | Outputs | transcript text, SRT and a Markdown summary written next to the video (`MEDIA_SINK=onedrive`) or to a local folder (`file`) |
