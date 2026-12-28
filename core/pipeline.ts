@@ -239,13 +239,6 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         }
         return finalFail(reason);
       };
-      // Only a 404 proves the file is gone. Any other lookup failure keeps the job, its
-      // transcript and its summary, and does not use up the retry budget.
-      const waitForLocation = async (error: unknown) => {
-        const reason = `source: ${errorSummary(error)}`;
-        await save({ error: reason });
-        log('media.location_pending', { item_id: id, status: job.status, reason });
-      };
       const ageMinutes = (Date.parse(now()) - Date.parse(job.updated_at)) / 60_000;
       let committedSegments: number | null = null;
 
@@ -257,33 +250,32 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           if (ageMinutes < SUBMITTING_GRACE_MINUTES) continue;
           await save({ status: 'queued' });
         }
-        // With a cached summary only the output write is left, so nothing goes to a provider.
-        // Read once: whether the location check is skipped and whether a summary is made must agree.
+        // With a cached summary only the output write is left: nothing goes to a provider, so the source is not
+        // asked again and the outputs go to the folder that was confirmed before the summary was made.
         const cachedSummary = job.status === 'transcribed' ? await deps.kv.get(summaryKey(id)) : null;
-        if (cachedSummary !== null) {
-          try {
-            job.item = await deps.source.currentItem(job.item);
-          } catch (error) {
-            // A sink that writes next to the source waits, unless the source is deleted: a moved file must
-            // not be written to its old folder. Other sinks do not depend on the source and use the last known location.
-            if (deps.sink.id === deps.source.id && !isNotFound(error)) {
-              await waitForLocation(error);
-              continue;
-            }
-          }
-        } else if (job.status === 'queued' || job.status === 'transcribed') {
+        let sourceGone = false;
+        if (job.status === 'queued' || (job.status === 'transcribed' && cachedSummary === null)) {
           // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
           try {
             job.item = await deps.source.currentItem(job.item);
           } catch (error) {
-            // Location not confirmed: send nothing.
-            if (isNotFound(error)) await fail(`source: ${errorSummary(error)}`, false, false);
-            else await waitForLocation(error);
-            continue;
+            // Location not confirmed: send nothing. Only a 404 proves the file is gone; any other failure
+            // keeps the job and its transcript for a later tick and does not use up the retry budget.
+            if (!isNotFound(error)) {
+              const reason = `source: ${errorSummary(error)}`;
+              await save({ error: reason });
+              log('media.location_pending', { item_id: id, status: job.status, reason });
+              continue;
+            }
+            if (job.status === 'queued') {
+              await fail(`source: ${errorSummary(error)}`, false, false);
+              continue;
+            }
+            sourceGone = true; // Nothing is sent; the finished transcript is still written, without a summary.
           }
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
           const watched = deps.source.isWatched?.(job.item) ?? true;
-          if (!watched || !registry.policy.external_privacy_classes.includes(privacyClass)) {
+          if (!sourceGone && (!watched || !registry.policy.external_privacy_classes.includes(privacyClass))) {
             const subject = watched ? `privacy_class ${privacyClass}` : 'a file moved out of the watched folder';
             const reason = `${subject} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
             await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
@@ -338,7 +330,9 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           }
           // Keep the summary so a failed sink write retries without paying for a new one.
           let summary = cachedSummary;
-          if (summary === null) {
+          if (sourceGone) {
+            log('media.summary_skipped', { item_id: id, reason: 'source file is gone' });
+          } else if (summary === null) {
             summary = await deps.summarizer.summarize({ ...route, file_name: job.item.name, transcript });
             await deps.kv.put(summaryKey(id), summary);
           }
