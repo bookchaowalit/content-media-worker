@@ -57,6 +57,10 @@ export function isRetryable(error: unknown): boolean {
   return false;
 }
 
+export function isNotFound(error: unknown): boolean {
+  return error instanceof ProviderHttpError && error.status === 404;
+}
+
 /** Safe, fixed description of an error for logs and job records. */
 export function errorSummary(error: unknown): string {
   if (error instanceof ProviderHttpError || error instanceof ProviderTimeoutError) return error.message;

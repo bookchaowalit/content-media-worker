@@ -1,4 +1,4 @@
-import { isRetryable, ProviderHttpError, request, requestJson } from '../core/http.js';
+import { isNotFound, isRetryable, ProviderHttpError, request, requestJson } from '../core/http.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -120,7 +120,7 @@ export class OneDrive implements MediaSource {
     let deltaLink: string | undefined;
     // Delta responses omit parentReference.path, but routing depends on the
     // folder (Meetings / Edit / Content), so resolve each parent once per run.
-    // Failures are remembered too: null is unconfirmed, 'gone' is deleted.
+    // Failures are remembered too: null is unconfirmed, 'missing' is a 404.
     const folderPaths = new Map<string, string | null>();
     for (let page = 0; next && page < 50; page += 1) {
       const body: { value?: DriveItem[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await this.graph(next);
@@ -136,6 +136,10 @@ export class OneDrive implements MediaSource {
       next = body['@odata.nextLink'];
       deltaLink = body['@odata.deltaLink'] ?? deltaLink;
     }
+    // Expired sign-in, throttling and outages affect every item: retry the whole tick.
+    const rethrowGlobal = (error: unknown) => {
+      if (isRetryable(error) || (error instanceof ProviderHttpError && error.status === 401)) throw error;
+    };
     const items: MediaItem[] = [];
     const deferred: MediaItem[] = [];
     for (const media of found.values()) {
@@ -144,14 +148,21 @@ export class OneDrive implements MediaSource {
           try {
             folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
           } catch (error) {
-            // Expired sign-in, throttling and outages affect every folder: retry the whole tick.
-            if (isRetryable(error) || (error instanceof ProviderHttpError && error.status === 401)) throw error;
-            folderPaths.set(media.parent_id, error instanceof ProviderHttpError && error.status === 404 ? 'gone' : null);
+            rethrowGlobal(error);
+            folderPaths.set(media.parent_id, isNotFound(error) ? 'missing' : null);
           }
         }
         const path = folderPaths.get(media.parent_id)!;
-        // The folder is gone: delta reports the file again if it still exists.
-        if (path === 'gone') continue;
+        // A missing folder does not prove the file is deleted, so ask for the file by its ID.
+        if (path === 'missing') {
+          try {
+            items.push(await this.currentItem(media));
+          } catch (error) {
+            rethrowGlobal(error);
+            if (!isNotFound(error)) deferred.push(media);
+          }
+          continue;
+        }
         // One unreadable folder must not stop the others.
         if (path === null) {
           deferred.push(media);

@@ -1,7 +1,7 @@
 import { decideMediaRoute, DEFAULT_MEDIA_ROUTING_REGISTRY, type MediaRouteDecision, type MediaRoutingRegistry } from '../vendor/media_router.js';
 import { getJson, putJson } from '../state/kv.js';
 import { createSttAdapter, type WorkerEnv } from '../stt/index.js';
-import { errorSummary, isRetryable, ProviderHttpError } from './http.js';
+import { errorSummary, isNotFound, isRetryable } from './http.js';
 import { privacyClassFor, type PrivacyFolders } from './privacy.js';
 import { toSrt } from './transcript.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink, SttAdapter, Summarizer, Transcript, WorkerLog } from './types.js';
@@ -239,6 +239,13 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         }
         return finalFail(reason);
       };
+      // Only a 404 proves the file is gone. Any other lookup failure keeps the job, its
+      // transcript and its summary, and does not use up the retry budget.
+      const waitForLocation = async (error: unknown) => {
+        const reason = `source: ${errorSummary(error)}`;
+        await save({ error: reason });
+        log('media.location_pending', { item_id: id, status: job.status, reason });
+      };
       const ageMinutes = (Date.parse(now()) - Date.parse(job.updated_at)) / 60_000;
       let committedSegments: number | null = null;
 
@@ -254,13 +261,16 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         // Read once: whether the location check is skipped and whether a summary is made must agree.
         const cachedSummary = job.status === 'transcribed' ? await deps.kv.get(summaryKey(id)) : null;
         if (cachedSummary !== null) {
-          try {
-            job.item = await deps.source.currentItem(job.item);
-          } catch (error) {
-            // Only a deleted source keeps the last known location; a moved file must not be written to its old one.
-            if (!(error instanceof ProviderHttpError && error.status === 404)) {
-              await fail(`source: ${errorSummary(error)}`, true, false);
-              continue;
+          // Only a sink that writes next to the source file needs its location; others write without the source.
+          if (deps.sink.id === deps.source.id) {
+            try {
+              job.item = await deps.source.currentItem(job.item);
+            } catch (error) {
+              // Only a deleted source keeps the last known location; a moved file must not be written to its old one.
+              if (!isNotFound(error)) {
+                await waitForLocation(error);
+                continue;
+              }
             }
           }
         } else if (job.status === 'queued' || job.status === 'transcribed') {
@@ -268,8 +278,9 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           try {
             job.item = await deps.source.currentItem(job.item);
           } catch (error) {
-            // Location not confirmed: send nothing; retry or fail like any other source problem.
-            await fail(`source: ${errorSummary(error)}`, isRetryable(error), false);
+            // Location not confirmed: send nothing.
+            if (isNotFound(error)) await fail(`source: ${errorSummary(error)}`, false, false);
+            else await waitForLocation(error);
             continue;
           }
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);

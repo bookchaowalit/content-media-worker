@@ -330,7 +330,7 @@ test('nothing is sent while the current location cannot be confirmed', async () 
   const { submitted, job } = await privacyTick([{ id: 'a', folder_path: '/Transcribe/Content' }], '/=public', undefined, unavailable);
   assert.deepEqual(submitted, []);
   assert.equal((await job('a')).status, 'queued');
-  assert.equal((await job('a')).attempts, 1);
+  assert.equal((await job('a')).attempts, 0); // waiting does not use up the retry budget
 
   const fixture = await outputJob(new MemoryKv());
   await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: unavailable } });
@@ -342,10 +342,31 @@ test('a cached summary waits while the current location is unresolved', async ()
   const fixture = await outputJob(kv);
   await kv.put('summary:V1', 'cached summary');
   const unresolved = async () => { throw new Error('OneDrive returned no current location'); };
-  await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: unresolved } });
+  const deps = { ...fixture.deps, source: { ...fixture.deps.source, currentItem: unresolved } };
+  for (let tick = 0; tick < 7; tick += 1) await runTick(deps); // more than maxAttempts
   assert.equal(fixture.writes(), 0);
   assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'transcribed');
   assert.equal(await kv.get('summary:V1'), 'cached summary');
+  assert.ok(await kv.get('transcript:V1'));
+
+  // A sink that does not write next to the source needs no location.
+  let writes = 0;
+  await runTick({ ...deps, sink: { id: 'file', async write() { writes += 1; } } });
+  assert.deepEqual([writes, fixture.summaries()], [1, 0]);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+});
+
+test('a transcribed job keeps its transcript while its location is unconfirmed, then finishes', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const unresolved = async () => { throw new Error('OneDrive returned no current location'); };
+  const waiting = { ...fixture.deps, source: { ...fixture.deps.source, currentItem: unresolved } };
+  for (let tick = 0; tick < 7; tick += 1) await runTick(waiting); // more than maxAttempts
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'transcribed');
+  assert.ok(await kv.get('transcript:V1'));
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+  await runTick(fixture.deps);
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1]);
 });
 
 test('OneDrive defers an item with an unconfirmed folder without stopping the others', async () => {
@@ -390,6 +411,23 @@ test('OneDrive looks up a forbidden folder once per tick and keeps its items', a
   const checkpoint = JSON.parse((await kv.get('onedrive:delta_link'))!);
   assert.match(checkpoint.link, /CURSOR2/);
   assert.deepEqual(checkpoint.deferred.map((item: MediaItem) => item.id), ['a', 'b']);
+});
+
+test('OneDrive drops a file in a missing folder only when the file itself is gone', async () => {
+  const file = (id: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: 'P9' } });
+  const fixture = fakeFetch([
+    [/GET .*\/me\/drive\/items\/moved\?/, () => ({ id: 'moved', name: 'moved.mp4', parentReference: { id: 'P1' } })],
+    [/GET .*\/me\/drive\/items\/kept\?/, () => ({ id: 'kept', name: 'kept.mp4', parentReference: { id: 'P9' } })],
+    ...oneDriveHandlers([file('moved'), file('kept'), file('deleted')]),
+  ]);
+  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
+  const changes = await new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }).listChanges();
+  assert.deepEqual(changes.items.map(item => [item.id, item.parent_id, item.folder_path]), [['moved', 'P1', '/Transcribe/Meetings']]);
+  await changes.commit();
+  assert.deepEqual(JSON.parse((await kv.get('onedrive:delta_link'))!).deferred.map((item: MediaItem) => item.id), ['kept']);
 });
 
 test('OneDrive does not report a file as deleted when only its folder is missing', async () => {
