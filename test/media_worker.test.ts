@@ -433,16 +433,39 @@ test('OneDrive drops a file in a missing folder only when the file itself is gon
     [/GET .*\/me\/drive\/items\/kept\?/, () => ({ id: 'kept', name: 'kept.mp4', parentReference: { id: 'P9' } })],
     [/GET .*\/me\/drive\/items\/outside\?/, () => ({ id: 'outside', name: 'outside.mp4', parentReference: { id: 'P2' } })],
     [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Transcribe-old', parentReference: { path: '/drive/root:' } })],
-    ...oneDriveHandlers([file('moved'), file('kept'), file('outside'), file('deleted')]),
+    ...oneDriveHandlers([file('throttled'), file('moved'), file('kept'), file('outside'), file('deleted')]),
   ]);
-  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const fetch: typeof fixture.fetch = async (url, init) => {
+    if (/\/items\/throttled\?/.test(url)) return new Response(null, { status: 429 });
+    return /\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init);
+  };
   const kv = new MemoryKv();
   await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
   await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
   const changes = await new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }).listChanges();
   assert.deepEqual(changes.items.map(item => [item.id, item.parent_id, item.folder_path]), [['moved', 'P1', '/Transcribe/Meetings']]);
   await changes.commit();
-  assert.deepEqual(JSON.parse((await kv.get('onedrive:delta_link'))!).deferred.map((item: MediaItem) => item.id), ['kept']);
+  assert.deepEqual(JSON.parse((await kv.get('onedrive:delta_link'))!).deferred.map((item: MediaItem) => item.id), ['throttled', 'kept']);
+});
+
+test('a job whose file left the watched folder is blocked before transcription and before summary', async () => {
+  const { fetch, calls } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/V1\?/, () => ({ id: 'V1', name: MEETING_ITEM.name, parentReference: { id: 'P2' } })],
+    [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Meetings', parentReference: { path: '/drive/root:/Personal' } })],
+    ...oneDriveHandlers([]),
+  ]);
+  for (const status of ['queued', 'transcribed'] as const) {
+    const kv = new MemoryKv();
+    const fixture = await outputJob(kv);
+    await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status }));
+    await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+    await runTick({ ...fixture.deps, source: new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }) });
+    const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+    assert.equal(job.status, 'blocked');
+    assert.match(job.error!, /moved out of the watched folder/);
+    assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+  }
+  assert.ok(calls.every(call => !call.url.includes('downloadUrl')));
 });
 
 test('OneDrive does not report a file as deleted when only its folder is missing', async () => {

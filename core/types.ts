@@ -66,6 +66,8 @@ export interface MediaSource {
   listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }>;
   /** The item with its present name and folder; throws when they cannot be confirmed. */
   currentItem(item: MediaItem): Promise<MediaItem>;
+  /** False when the item's folder is outside the part of the source this worker watches. */
+  isWatched?(item: MediaItem): boolean;
   /** Short-lived URL the transcription provider fetches directly. Never logged or stored. */
   mediaUrl(item: MediaItem): Promise<string>;
 }

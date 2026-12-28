@@ -282,8 +282,10 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
             continue;
           }
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
-          if (!registry.policy.external_privacy_classes.includes(privacyClass)) {
-            const reason = `privacy_class ${privacyClass} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
+          const watched = deps.source.isWatched?.(job.item) ?? true;
+          if (!watched || !registry.policy.external_privacy_classes.includes(privacyClass)) {
+            const subject = watched ? `privacy_class ${privacyClass}` : 'a file moved out of the watched folder';
+            const reason = `${subject} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
             await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
             log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
             await finishTerminal(job);

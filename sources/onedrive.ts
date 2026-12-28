@@ -137,10 +137,6 @@ export class OneDrive implements MediaSource {
       next = body['@odata.nextLink'];
       deltaLink = body['@odata.deltaLink'] ?? deltaLink;
     }
-    // Expired sign-in, throttling and outages affect every item: retry the whole tick.
-    const rethrowGlobal = (error: unknown) => {
-      if (isRetryable(error) || (error instanceof ProviderHttpError && error.status === 401)) throw error;
-    };
     const items: MediaItem[] = [];
     const deferred: MediaItem[] = [];
     for (const media of found.values()) {
@@ -149,7 +145,8 @@ export class OneDrive implements MediaSource {
           try {
             folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
           } catch (error) {
-            rethrowGlobal(error);
+            // Expired sign-in, throttling and outages affect every folder: retry the whole tick.
+            if (isRetryable(error) || (error instanceof ProviderHttpError && error.status === 401)) throw error;
             folderPaths.set(media.parent_id, isNotFound(error) ? 'missing' : null);
           }
         }
@@ -159,9 +156,9 @@ export class OneDrive implements MediaSource {
           try {
             const current = await this.currentItem(media);
             // Moved out of the watched folder: no longer ours to send. Delta reports it if it returns.
-            if (this.isWatched(current.folder_path)) items.push(current);
+            if (this.isWatched(current)) items.push(current);
           } catch (error) {
-            rethrowGlobal(error);
+            // One file that cannot be read now is kept for the next tick and does not stop the others.
             if (!isNotFound(error)) deferred.push(media);
           }
           continue;
@@ -181,9 +178,9 @@ export class OneDrive implements MediaSource {
     return { items, commit };
   }
 
-  /** Whether a folder is the watched root or inside it. */
-  private isWatched(folderPath: string): boolean {
-    return `${normalizeFolder(folderPath)}/`.startsWith(`${normalizeFolder(`/${this.options.rootPath}`)}/`);
+  /** Whether the item's folder is the watched root or inside it. */
+  isWatched(item: MediaItem): boolean {
+    return `${normalizeFolder(item.folder_path)}/`.startsWith(`${normalizeFolder(`/${this.options.rootPath}`)}/`);
   }
 
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
