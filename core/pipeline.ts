@@ -261,16 +261,14 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         // Read once: whether the location check is skipped and whether a summary is made must agree.
         const cachedSummary = job.status === 'transcribed' ? await deps.kv.get(summaryKey(id)) : null;
         if (cachedSummary !== null) {
-          // Only a sink that writes next to the source file needs its location; others write without the source.
-          if (deps.sink.id === deps.source.id) {
-            try {
-              job.item = await deps.source.currentItem(job.item);
-            } catch (error) {
-              // Only a deleted source keeps the last known location; a moved file must not be written to its old one.
-              if (!isNotFound(error)) {
-                await waitForLocation(error);
-                continue;
-              }
+          try {
+            job.item = await deps.source.currentItem(job.item);
+          } catch (error) {
+            // A sink that writes next to the source waits, unless the source is deleted: a moved file must
+            // not be written to its old folder. Other sinks do not depend on the source and use the last known location.
+            if (deps.sink.id === deps.source.id && !isNotFound(error)) {
+              await waitForLocation(error);
+              continue;
             }
           }
         } else if (job.status === 'queued' || job.status === 'transcribed') {

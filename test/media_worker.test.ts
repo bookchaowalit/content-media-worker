@@ -356,6 +356,19 @@ test('a cached summary waits while the current location is unresolved', async ()
   assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
 });
 
+test('a cached summary is written to the current folder by a sink outside the source', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await kv.put('summary:V1', 'cached summary');
+  const folders: string[] = [];
+  await runTick({
+    ...fixture.deps,
+    source: { ...fixture.deps.source, currentItem: async (item: MediaItem) => ({ ...item, folder_path: '/Transcribe/New' }) },
+    sink: { id: 'file', async write(item: MediaItem) { folders.push(item.folder_path); } },
+  });
+  assert.deepEqual(folders, ['/Transcribe/New']);
+});
+
 test('a transcribed job keeps its transcript while its location is unconfirmed, then finishes', async () => {
   const kv = new MemoryKv();
   const fixture = await outputJob(kv);
@@ -418,7 +431,9 @@ test('OneDrive drops a file in a missing folder only when the file itself is gon
   const fixture = fakeFetch([
     [/GET .*\/me\/drive\/items\/moved\?/, () => ({ id: 'moved', name: 'moved.mp4', parentReference: { id: 'P1' } })],
     [/GET .*\/me\/drive\/items\/kept\?/, () => ({ id: 'kept', name: 'kept.mp4', parentReference: { id: 'P9' } })],
-    ...oneDriveHandlers([file('moved'), file('kept'), file('deleted')]),
+    [/GET .*\/me\/drive\/items\/outside\?/, () => ({ id: 'outside', name: 'outside.mp4', parentReference: { id: 'P2' } })],
+    [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Transcribe-old', parentReference: { path: '/drive/root:' } })],
+    ...oneDriveHandlers([file('moved'), file('kept'), file('outside'), file('deleted')]),
   ]);
   const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
   const kv = new MemoryKv();

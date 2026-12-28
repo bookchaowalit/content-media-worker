@@ -7,7 +7,7 @@ const PRIVACY_CLASSES: readonly string[] = ['public', 'internal', 'private', 're
 export type PrivacyFolders = ReadonlyMap<string, PrivacyClass>;
 
 // OneDrive paths are case-insensitive. The drive root becomes "".
-const normalizeFolder = (path: string) => path.trim().normalize('NFC').toLowerCase().replace(/\/{2,}/g, '/').replace(/\/$/, '');
+export const normalizeFolder = (path: string) => path.trim().normalize('NFC').toLowerCase().replace(/\/{2,}/g, '/').replace(/\/$/, '');
 
 /** Parses MEDIA_PRIVACY_FOLDERS: "/Folder=class;/Other/Folder=class". Errors never carry the value. */
 export function parsePrivacyFolders(raw: string | undefined): PrivacyFolders {

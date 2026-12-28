@@ -1,4 +1,5 @@
 import { isNotFound, isRetryable, ProviderHttpError, request, requestJson } from '../core/http.js';
+import { normalizeFolder } from '../core/privacy.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -156,7 +157,9 @@ export class OneDrive implements MediaSource {
         // A missing folder does not prove the file is deleted, so ask for the file by its ID.
         if (path === 'missing') {
           try {
-            items.push(await this.currentItem(media));
+            const current = await this.currentItem(media);
+            // Moved out of the watched folder: no longer ours to send. Delta reports it if it returns.
+            if (this.isWatched(current.folder_path)) items.push(current);
           } catch (error) {
             rethrowGlobal(error);
             if (!isNotFound(error)) deferred.push(media);
@@ -176,6 +179,11 @@ export class OneDrive implements MediaSource {
       await this.options.kv.put(DELTA_KEY, JSON.stringify({ link: deltaLink ?? checkpoint.link, deferred }));
     };
     return { items, commit };
+  }
+
+  /** Whether a folder is the watched root or inside it. */
+  private isWatched(folderPath: string): boolean {
+    return `${normalizeFolder(folderPath)}/`.startsWith(`${normalizeFolder(`/${this.options.rootPath}`)}/`);
   }
 
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
