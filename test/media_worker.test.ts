@@ -359,7 +359,7 @@ test('a cached summary is written to the last confirmed folder without asking th
     folder = { parent_id: 'P-other', folder_path: '/Personal' }; // moved out after the failed write
     await runTick(deps);
     assert.deepEqual(folders, ['P-new:/Transcribe/New', 'P-new:/Transcribe/New']);
-    assert.deepEqual([lookups, fixture.summaries()], [1, 1]);
+    assert.deepEqual([lookups, fixture.summaries()], [2, 1]); // both before the summary
     assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
   }
 });
@@ -415,6 +415,27 @@ test('OneDrive uses the last delta entry and asks for the file when its folder i
   await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
   const { items } = await new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }).listChanges();
   assert.deepEqual(items.map(item => [item.id, item.folder_path]), [['repeated', '/Transcribe/Meetings'], ['moved', '/Transcribe/Meetings']]);
+});
+
+test('a file moved to a restricted folder while its location is saved is not summarized', async () => {
+  let folder = '/Transcribe/Meetings';
+  class MovingKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      await super.put(key, value);
+      if (armed && key === 'job:V1') folder = '/Transcribe/HR';
+    }
+  }
+  let armed = false;
+  const kv = new MovingKv();
+  const fixture = await outputJob(kv);
+  armed = true;
+  await runTick({
+    ...fixture.deps,
+    privacyFolders: parsePrivacyFolders('/Transcribe/Meetings=internal;/Transcribe/HR=restricted'),
+    source: { ...fixture.deps.source, currentItem: async (item: MediaItem) => ({ ...item, folder_path: folder }) },
+  });
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'blocked');
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
 });
 
 test('an output retry after a failed done save goes to the same confirmed folder', async () => {

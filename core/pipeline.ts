@@ -273,9 +273,9 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
         // With a cached summary only the output write is left: nothing goes to a provider, so the source is not
         // asked again and the outputs go to the folder that was confirmed before the summary was made.
         const cachedSummary = job.status === 'transcribed' ? await deps.kv.get(summaryKey(id)) : null;
-        let sourceGone = false;
-        if (job.status === 'queued' || (job.status === 'transcribed' && cachedSummary === null)) {
-          // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
+        // Check before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
+        const confirmLocation = async (): Promise<'ok' | 'gone' | 'stop'> => {
+          let gone = false;
           try {
             job.item = await deps.source.currentItem(job.item);
           } catch (error) {
@@ -285,24 +285,31 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
               const reason = `source: ${errorSummary(error)}`;
               await save({ error: reason });
               log('media.location_pending', { item_id: id, status: job.status, reason });
-              continue;
+              return 'stop';
             }
             if (job.status === 'queued') {
               await fail(`source: ${errorSummary(error)}`, false, false);
-              continue;
+              return 'stop';
             }
-            sourceGone = true; // Nothing is sent; the finished transcript is still written, without a summary.
+            gone = true; // Nothing is sent; the finished transcript is still written, without a summary.
           }
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
           const watched = deps.source.isWatched?.(job.item) ?? true;
-          if (!sourceGone && (!watched || !registry.policy.external_privacy_classes.includes(privacyClass))) {
+          if (!gone && (!watched || !registry.policy.external_privacy_classes.includes(privacyClass))) {
             const subject = watched ? `privacy_class ${privacyClass}` : 'a file moved out of the watched folder';
             const reason = `${subject} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
             await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
             log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
             await finishTerminal(job);
-            continue;
+            return 'stop';
           }
+          return gone ? 'gone' : 'ok';
+        };
+        let sourceGone = false;
+        if (job.status === 'queued' || (job.status === 'transcribed' && cachedSummary === null)) {
+          const location = await confirmLocation();
+          if (location === 'stop') continue;
+          sourceGone = location === 'gone';
         }
         if (job.status === 'queued') {
           const providerId = job.provider_id!;
@@ -354,6 +361,15 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
             log('media.summary_skipped', { item_id: id, reason: 'source file is gone' });
           } else if (summary === null) {
             await save({}); // Keep the confirmed folder before the paid call: output retries use it.
+            // The save took time, so ask once more right before the transcript leaves.
+            const saved = job.item;
+            const location = await confirmLocation();
+            if (location === 'stop') continue;
+            if (location === 'gone' || job.item.parent_id !== saved.parent_id || job.item.name !== saved.name) {
+              await save({});
+              log('media.location_pending', { item_id: id, status: job.status, reason: 'source changed during the check' });
+              continue; // The next tick starts from the new location.
+            }
             summary = await deps.summarizer.summarize({ ...route, file_name: job.item.name, transcript });
             try {
               await deps.kv.put(summaryKey(id), summary);
