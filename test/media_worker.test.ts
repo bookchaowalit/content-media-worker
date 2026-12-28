@@ -337,6 +337,38 @@ test('nothing is sent while the current location cannot be confirmed', async () 
   assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
 });
 
+test('a cached summary waits while the current location is unresolved', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await kv.put('summary:V1', 'cached summary');
+  const unresolved = async () => { throw new Error('OneDrive returned no current location'); };
+  await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: unresolved } });
+  assert.equal(fixture.writes(), 0);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'transcribed');
+  assert.equal(await kv.get('summary:V1'), 'cached summary');
+});
+
+test('OneDrive defers an item with an unconfirmed folder without stopping the others', async () => {
+  let folder: Record<string, unknown> = { id: 'P9', name: 'Later' };
+  const file = (id: string, parent: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: parent } });
+  const { fetch } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/P9\?/, () => folder],
+    ...oneDriveHandlers([file('bad', 'P9'), file('V1', 'P1')]),
+  ]);
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const first = await drive.listChanges();
+  assert.deepEqual(first.items.map(item => item.id), ['V1']);
+  await first.commit();
+  folder = { ...folder, parentReference: { path: '/drive/root:/Transcribe' } };
+  const second = await drive.listChanges();
+  assert.deepEqual(second.items.map(item => [item.id, item.folder_path]), [['bad', '/Transcribe/Later']]);
+  await second.commit();
+  assert.deepEqual((await drive.listChanges()).items, []);
+});
+
 test('OneDrive resolves the current folder and keeps percent signs in folder names', async () => {
   let folder = { id: 'P9', name: 'A%20B', parentReference: { path: '/drive/root:/My%20Files' } };
   const { fetch } = fakeFetch([

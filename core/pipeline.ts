@@ -1,7 +1,7 @@
 import { decideMediaRoute, DEFAULT_MEDIA_ROUTING_REGISTRY, type MediaRouteDecision, type MediaRoutingRegistry } from '../vendor/media_router.js';
 import { getJson, putJson } from '../state/kv.js';
 import { createSttAdapter, type WorkerEnv } from '../stt/index.js';
-import { errorSummary, isRetryable } from './http.js';
+import { errorSummary, isRetryable, ProviderHttpError } from './http.js';
 import { privacyClassFor, type PrivacyFolders } from './privacy.js';
 import { toSrt } from './transcript.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink, SttAdapter, Summarizer, Transcript, WorkerLog } from './types.js';
@@ -251,10 +251,18 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           await save({ status: 'queued' });
         }
         // With a cached summary only the output write is left, so nothing goes to a provider.
-        const summarized = job.status === 'transcribed' && (await deps.kv.get(summaryKey(id))) !== null;
-        if (summarized) {
-          // Follow a move if possible; a deleted source must not purge outputs the sink can still save.
-          job.item = await deps.source.currentItem(job.item).catch(() => job.item);
+        // Read once: whether the location check is skipped and whether a summary is made must agree.
+        const cachedSummary = job.status === 'transcribed' ? await deps.kv.get(summaryKey(id)) : null;
+        if (cachedSummary !== null) {
+          try {
+            job.item = await deps.source.currentItem(job.item);
+          } catch (error) {
+            // Only a deleted source keeps the last known location; a moved file must not be written to its old one.
+            if (!(error instanceof ProviderHttpError && error.status === 404)) {
+              await fail(`source: ${errorSummary(error)}`, true, false);
+              continue;
+            }
+          }
         } else if (job.status === 'queued' || job.status === 'transcribed') {
           // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
           try {
@@ -318,7 +326,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
             continue;
           }
           // Keep the summary so a failed sink write retries without paying for a new one.
-          let summary = await deps.kv.get(summaryKey(id));
+          let summary = cachedSummary;
           if (summary === null) {
             summary = await deps.summarizer.summarize({ ...route, file_name: job.item.name, transcript });
             await deps.kv.put(summaryKey(id), summary);

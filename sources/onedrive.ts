@@ -1,10 +1,11 @@
-import { ProviderHttpError, request, requestJson } from '../core/http.js';
+import { ProviderHttpError, ProviderTimeoutError, request, requestJson } from '../core/http.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const SCOPE = 'Files.ReadWrite offline_access';
 export const ONEDRIVE_REFRESH_KEY = 'onedrive:refresh_token';
 const DELTA_KEY = 'onedrive:delta_link';
+const DEFERRED_KEY = 'onedrive:deferred_items';
 const MEDIA_MIME = /^(video|audio)\//i;
 
 export interface OneDriveOptions {
@@ -110,7 +111,10 @@ export class OneDrive implements MediaSource {
       const link = latest['@odata.deltaLink'];
       return { items: [], commit: async () => { if (link) await this.options.kv.put(DELTA_KEY, link); } };
     }
-    const items: MediaItem[] = [];
+    // Items whose folder could not be confirmed earlier; the cursor has already passed them.
+    const found = new Map<string, MediaItem>();
+    for (const media of JSON.parse((await this.options.kv.get(DEFERRED_KEY)) || '[]') as MediaItem[]) found.set(media.id, media);
+    const unresolved = new Set(found.keys());
     let next: string | undefined = saved || folder;
     let deltaLink: string | undefined;
     // Delta responses omit parentReference.path, but routing depends on the
@@ -119,18 +123,41 @@ export class OneDrive implements MediaSource {
     for (let page = 0; next && page < 50; page += 1) {
       const body: { value?: DriveItem[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await this.graph(next);
       for (const item of body.value || []) {
+        // The newest delta entry replaces a deferred one, including a deletion.
+        found.delete(item.id);
+        unresolved.delete(item.id);
         const media = toMediaItem(item);
         if (!media) continue;
-        if (!item.parentReference?.path && media.parent_id) {
-          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
-          media.folder_path = folderPaths.get(media.parent_id)!;
-        }
-        items.push(media);
+        found.set(media.id, media);
+        if (!item.parentReference?.path && media.parent_id) unresolved.add(media.id);
       }
       next = body['@odata.nextLink'];
       deltaLink = body['@odata.deltaLink'] ?? deltaLink;
     }
-    return { items, commit: async () => { if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink); } };
+    const items: MediaItem[] = [];
+    const deferred: MediaItem[] = [];
+    for (const media of found.values()) {
+      if (unresolved.has(media.id)) {
+        try {
+          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
+        } catch (error) {
+          // The folder is gone: delta reports the file again if it still exists.
+          if (error instanceof ProviderHttpError && error.status === 404) continue;
+          if (error instanceof ProviderHttpError || error instanceof ProviderTimeoutError) throw error;
+          // Incomplete metadata for one folder must not stop the others.
+          deferred.push(media);
+          continue;
+        }
+        media.folder_path = folderPaths.get(media.parent_id)!;
+      }
+      items.push(media);
+    }
+    const commit = async () => {
+      // Deferred items first: a crash before the cursor write only repeats them.
+      await this.options.kv.put(DEFERRED_KEY, JSON.stringify(deferred));
+      if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink);
+    };
+    return { items, commit };
   }
 
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
