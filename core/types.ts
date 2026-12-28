@@ -64,6 +64,8 @@ export interface MediaSource {
   readonly id: string;
   /** New or changed media since the last call; the cursor is persisted by the source. */
   listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }>;
+  /** The item with its present name and folder; throws when they cannot be confirmed. */
+  currentItem(item: MediaItem): Promise<MediaItem>;
   /** Short-lived URL the transcription provider fetches directly. Never logged or stored. */
   mediaUrl(item: MediaItem): Promise<string>;
 }

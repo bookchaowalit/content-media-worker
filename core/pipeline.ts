@@ -165,9 +165,6 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
       if (existing) {
         // Recover a job saved before a crash left it outside the active set.
         if (ACTIVE_STATUSES.has(existing.status)) {
-          // A moved or renamed file must be judged by where it is now.
-          existing.item = item;
-          await putJson(deps.kv, jobKey(item.id), existing);
           active.add(item.id);
           activeJobs.set(item.id, existing);
         }
@@ -255,6 +252,13 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
         }
         if (job.status === 'queued' || job.status === 'transcribed') {
           // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
+          try {
+            job.item = await deps.source.currentItem(job.item);
+          } catch (error) {
+            // Location not confirmed: send nothing; retry or fail like any other source problem.
+            await fail(`source: ${errorSummary(error)}`, isRetryable(error), false);
+            continue;
+          }
           const privacyClass = privacyClassFor(job.item, registry, deps.privacyFolders);
           if (!registry.policy.external_privacy_classes.includes(privacyClass)) {
             const reason = `privacy_class ${privacyClass} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;

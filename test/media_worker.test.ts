@@ -131,7 +131,7 @@ function oneDriveHandlers(deltaItems: unknown[]): Array<[RegExp, Handler]> {
     [/GET .*\/delta\?token=latest/, () => ({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1' })],
     [/GET .*token=CURSOR1/, () => ({ value: deltaItems, '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR2' })],
     [/GET .*token=CURSOR2/, () => ({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR2' })],
-    [/GET .*\/me\/drive\/items\/V1\?\$select=/, () => ({ id: 'V1', '@microsoft.graph.downloadUrl': SIGNED_URL })],
+    [/GET .*\/me\/drive\/items\/V1\?\$select=/, call => (call.url.includes('downloadUrl') ? { id: 'V1', '@microsoft.graph.downloadUrl': SIGNED_URL } : { id: 'V1', name: deltaItems.map(item => (item as { name: string }).name)[0], parentReference: { id: 'P1' } })],
     [/GET .*\/me\/drive\/items\/P1\?\$select=/, () => ({ id: 'P1', name: 'Meetings', parentReference: { path: '/drive/root:/Transcribe' } })],
     [/PUT .*\/me\/drive\/items\/P1:/, () => ({ id: 'out' })],
   ];
@@ -227,7 +227,7 @@ test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive w
   for (const marker of ['SIGNED-DOWNLOAD-MARKER', GATEWAY_TOKEN, PROVIDER_KEY]) assert.equal(everything.includes(marker), false, marker);
 });
 
-async function privacyTick(items: Array<Partial<MediaItem> & { id: string }>, setting?: string, seed?: (kv: MemoryKv) => Promise<void>) {
+async function privacyTick(items: Array<Partial<MediaItem> & { id: string }>, setting?: string, seed?: (kv: MemoryKv) => Promise<void>, currentItem = async (item: MediaItem) => item) {
   const submitted: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
   const kv = new MemoryKv();
@@ -238,6 +238,7 @@ async function privacyTick(items: Array<Partial<MediaItem> & { id: string }>, se
       async listChanges() {
         return { items: items.map(item => ({ name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600, ...item })), async commit() {} };
       },
+      currentItem,
       async mediaUrl(item) { return `https://media.test/${item.id}`; },
     },
     sink: { id: 'noop', async write() {} },
@@ -315,20 +316,43 @@ test('a job queued before the privacy rule is blocked instead of submitted', asy
   assert.match((await job('old')).error!, /privacy_class private/);
 });
 
-test('a queued file moved to a restricted folder is blocked by its new folder', async () => {
-  const setting = '/Transcribe/Content=public;/Transcribe/Private=restricted';
-  const { submitted, job } = await privacyTick([{ id: 'moved', folder_path: '/Transcribe/Private' }], setting, async kv => {
-    const item: MediaItem = { id: 'moved', name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe/Content', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600 };
-    const at = '2026-12-03T03:00:00.000Z';
-    await kv.put('jobs:active', JSON.stringify([item.id]));
-    await kv.put('job:moved', JSON.stringify({
-      contract: JOB_RECORD_CONTRACT, item, status: 'queued', decision: decideMediaRoute({ file_name: item.name }, { env: { SPEECHMATICS_API_KEY: 'k' } }),
-      provider_id: 'speechmatics-enhanced', fallback_provider_ids: [], provider_job_id: null, attempts: 0, error: null, created_at: at, updated_at: at,
-    } satisfies JobRecord));
-  });
+test('a file whose folder became restricted after discovery is blocked by its current folder', async () => {
+  const { submitted, job } = await privacyTick([{ id: 'moved', folder_path: '/Transcribe/Content' }],
+    '/Transcribe/Content=public;/Transcribe/Private=restricted', undefined,
+    async item => ({ ...item, folder_path: '/Transcribe/Private' }));
   assert.deepEqual(submitted, []);
   assert.equal((await job('moved')).status, 'blocked');
   assert.equal((await job('moved')).item.folder_path, '/Transcribe/Private');
+});
+
+test('nothing is sent while the current location cannot be confirmed', async () => {
+  const unavailable = async () => { throw new ProviderHttpError('microsoft-graph', 503, true); };
+  const { submitted, job } = await privacyTick([{ id: 'a', folder_path: '/Transcribe/Content' }], '/=public', undefined, unavailable);
+  assert.deepEqual(submitted, []);
+  assert.equal((await job('a')).status, 'queued');
+  assert.equal((await job('a')).attempts, 1);
+
+  const fixture = await outputJob(new MemoryKv());
+  await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: unavailable } });
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+});
+
+test('OneDrive resolves the current folder and keeps percent signs in folder names', async () => {
+  let folder = { id: 'P9', name: 'A%20B', parentReference: { path: '/drive/root:/My%20Files' } };
+  const { fetch } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/F1\?/, () => ({ id: 'F1', name: 'new.mp4', parentReference: { id: 'P9' } })],
+    [/GET .*\/me\/drive\/items\/F2\?/, () => ({ id: 'F2' })],
+    [/GET .*\/me\/drive\/items\/P9\?/, () => folder],
+    ...oneDriveHandlers([]),
+  ]);
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const item: MediaItem = { id: 'F1', name: 'old.mp4', parent_id: 'P0', folder_path: '/Old', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 1 };
+  assert.deepEqual(await drive.currentItem(item), { ...item, name: 'new.mp4', parent_id: 'P9', folder_path: '/My Files/A%20B' });
+  folder = { ...folder, name: '100%' };
+  assert.equal(await drive.folderPath('P9'), '/My Files/100%');
+  await assert.rejects(drive.currentItem({ ...item, id: 'F2' }), /no current location/);
 });
 
 test('a transcribed job under a stricter setting is not summarized and its transcript is purged, with cleanup retry', async () => {
@@ -411,6 +435,7 @@ async function outputJob(kv: MemoryKv) {
   const deps = {
     source: {
       id: 'fixture', async listChanges() { return { items: [], async commit() {} }; },
+      async currentItem(item: MediaItem) { return item; },
       async mediaUrl() { throw new Error('unexpected provider submission'); },
     },
     sink: { id: 'fixture', async write() { writes += 1; } },

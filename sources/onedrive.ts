@@ -41,15 +41,19 @@ function encodePath(path: string): string {
   return clean.split('/').map(encodeURIComponent).join('/');
 }
 
+/** Drive-relative, decoded parent path; Graph percent-encodes paths but not names. */
+function parentFolder(path: string): string {
+  return decodeURIComponent(path.replace(/^\/drive(?:s\/[^/]+)?\/root:?/, ''));
+}
+
 export function toMediaItem(item: DriveItem): MediaItem | null {
   if (item.deleted || !item.file || !MEDIA_MIME.test(item.file.mimeType || '')) return null;
-  const parentPath = (item.parentReference?.path || '').replace(/^\/drive\/root:?/, '') || '/';
   const durationMs = item.video?.duration ?? item.audio?.duration;
   return {
     id: item.id,
     name: item.name,
     parent_id: item.parentReference?.id || '',
-    folder_path: decodeURIComponent(parentPath),
+    folder_path: parentFolder(item.parentReference?.path || '') || '/',
     mime_type: item.file.mimeType || '',
     size_bytes: typeof item.size === 'number' ? item.size : null,
     duration_seconds: typeof durationMs === 'number' ? Math.round(durationMs / 1000) : null,
@@ -131,10 +135,17 @@ export class OneDrive implements MediaSource {
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
   async folderPath(folderId: string): Promise<string> {
     const folder = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(folderId)}?$select=id,name,parentReference`);
-    const parent = (folder.parentReference?.path || '').replace(/^\/drive\/root:?/, '');
     // The drive root itself has no parent path.
     if (!folder.parentReference?.path) return '/';
-    return decodeURIComponent(`${parent}/${folder.name}`.replace(/^\/{2,}/, '/'));
+    return `${parentFolder(folder.parentReference.path)}/${folder.name}`.replace(/^\/{2,}/, '/');
+  }
+
+  /** Delta omits files whose parent folder was renamed or moved, so ask for the path again. */
+  async currentItem(item: MediaItem): Promise<MediaItem> {
+    const current = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(item.id)}?$select=id,name,parentReference`);
+    const parentId = current.parentReference?.id;
+    if (!current.name || !parentId) throw new Error('OneDrive returned no current location');
+    return { ...item, name: current.name, parent_id: parentId, folder_path: await this.folderPath(parentId) };
   }
 
   async mediaUrl(item: MediaItem): Promise<string> {
