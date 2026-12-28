@@ -71,6 +71,24 @@ function baseName(name: string): string {
   return dot > 0 ? name.slice(0, dot) : name;
 }
 
+/** The same store, noting each error that came from it, so a failed state write is not taken for a failed step. */
+function trackErrors(kv: KeyValueStore, seen: WeakSet<object>): KeyValueStore {
+  const noted = async <T>(step: () => Promise<T>): Promise<T> => {
+    try {
+      return await step();
+    } catch (error) {
+      if (typeof error === 'object' && error !== null) seen.add(error);
+      throw error;
+    }
+  };
+  return {
+    get: key => noted(() => kv.get(key)),
+    put: (key, value) => noted(() => kv.put(key, value)),
+    delete: key => noted(() => kv.delete(key)),
+    ...(kv.tryLock ? { tryLock: (key: string, ttlSeconds: number) => kv.tryLock!(key, ttlSeconds) } : {}),
+  };
+}
+
 type OutputDecision = Pick<JobRecord['decision'], 'content_kind' | 'language' | 'needs_review'>;
 
 function summaryHeader(decision: OutputDecision, providerId: string | null, transcript: Transcript): string {
@@ -103,7 +121,9 @@ export function buildOutputs(fileName: string, decision: OutputDecision, provide
  * each. Every step is idempotent and persisted, so any scheduler (cron,
  * a loop, a queue trigger) on any runtime can call it repeatedly.
  */
-export async function runTick(deps: PipelineDeps): Promise<TickResult> {
+export async function runTick(input: PipelineDeps): Promise<TickResult> {
+  const stateErrors = new WeakSet<object>();
+  const deps: PipelineDeps = { ...input, kv: trackErrors(input.kv, stateErrors) };
   const registry = deps.registry ?? DEFAULT_MEDIA_ROUTING_REGISTRY;
   const log: WorkerLog = deps.log ?? (() => undefined);
   const clock = () => (deps.now ? deps.now() : new Date());
@@ -333,14 +353,23 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           if (sourceGone) {
             log('media.summary_skipped', { item_id: id, reason: 'source file is gone' });
           } else if (summary === null) {
+            await save({}); // Keep the confirmed folder before the paid call: output retries use it.
             summary = await deps.summarizer.summarize({ ...route, file_name: job.item.name, transcript });
-            await save({}); // Keep the confirmed folder first: output retries use it.
-            await deps.kv.put(summaryKey(id), summary);
+            try {
+              await deps.kv.put(summaryKey(id), summary);
+            } catch {
+              log('media.summary_not_cached', { item_id: id }); // The outputs can still be written now.
+            }
           }
           await deps.sink.write(job.item, buildOutputs(job.item.name, job.decision, job.provider_id, transcript, summary));
           committedSegments = transcript.segments.length;
         }
       } catch (error) {
+        if (job.status === 'transcribed' && typeof error === 'object' && error !== null && stateErrors.has(error)) {
+          // The state store failed, not the job: a final failure would delete the finished transcript.
+          log('media.state_pending', { item_id: id, status: job.status });
+          continue;
+        }
         await fail(errorSummary(error), isRetryable(error));
         continue;
       }

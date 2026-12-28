@@ -635,6 +635,43 @@ test('interrupted terminal state write leaves material for a safe output retry',
   assert.equal(await kv.get('summary:V1'), null);
 });
 
+test('one failed state read or write keeps a finished transcript and pays for one summary', async () => {
+  for (const broken of ['put job:V1', 'put summary:V1', 'get summary:V1', 'get transcript:V1']) {
+    let interrupt = false;
+    class InterruptedKv extends MemoryKv {
+      private check(step: string) {
+        if (!interrupt || step !== broken) return;
+        interrupt = false;
+        throw new Error('fixture state store interrupted');
+      }
+      override async get(key: string) {
+        this.check(`get ${key}`);
+        return super.get(key);
+      }
+      override async put(key: string, value: string) {
+        this.check(`put ${key}`);
+        return super.put(key, value);
+      }
+    }
+    const kv = new InterruptedKv();
+    const fixture = await outputJob(kv);
+    interrupt = true;
+    const first = await runTick(fixture.deps);
+    assert.equal(interrupt, false, broken);
+    assert.equal(first.failed, 0, broken);
+    if (broken === 'put summary:V1') {
+      assert.equal(first.done, 1); // Only the cache was lost; the outputs were written.
+    } else {
+      assert.equal(first.done, 0, broken);
+      const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+      assert.deepEqual([job.status, job.attempts], ['transcribed', 0], broken);
+      assert.ok(await kv.get('transcript:V1'), broken);
+      assert.equal((await runTick(fixture.deps)).done, 1, broken);
+    }
+    assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1], broken);
+  }
+});
+
 test('receipt or cleanup failure after commit stays terminal and retries without rewriting output', async () => {
   let interrupt = true;
   class InterruptedKv extends MemoryKv {
