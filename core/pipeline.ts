@@ -250,7 +250,12 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
           if (ageMinutes < SUBMITTING_GRACE_MINUTES) continue;
           await save({ status: 'queued' });
         }
-        if (job.status === 'queued' || job.status === 'transcribed') {
+        // With a cached summary only the output write is left, so nothing goes to a provider.
+        const summarized = job.status === 'transcribed' && (await deps.kv.get(summaryKey(id))) !== null;
+        if (summarized) {
+          // Follow a move if possible; a deleted source must not purge outputs the sink can still save.
+          job.item = await deps.source.currentItem(job.item).catch(() => job.item);
+        } else if (job.status === 'queued' || job.status === 'transcribed') {
           // Check again before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
           try {
             job.item = await deps.source.currentItem(job.item);

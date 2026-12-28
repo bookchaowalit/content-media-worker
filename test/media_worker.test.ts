@@ -353,6 +353,20 @@ test('OneDrive resolves the current folder and keeps percent signs in folder nam
   folder = { ...folder, name: '100%' };
   assert.equal(await drive.folderPath('P9'), '/My Files/100%');
   await assert.rejects(drive.currentItem({ ...item, id: 'F2' }), /no current location/);
+  folder = { id: 'P9', name: 'Private' } as typeof folder; // incomplete metadata is not the drive root
+  await assert.rejects(drive.currentItem(item), /no current location/);
+  folder = { id: 'P9', name: 'root', root: {} } as unknown as typeof folder;
+  assert.equal(await drive.folderPath('P9'), '/');
+});
+
+test('a cached summary is still written after the source is deleted', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await kv.put('summary:V1', 'cached summary');
+  const gone = async () => { throw new ProviderHttpError('microsoft-graph', 404, false); };
+  await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: gone } });
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 1]);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
 });
 
 test('a transcribed job under a stricter setting is not summarized and its transcript is purged, with cleanup retry', async () => {

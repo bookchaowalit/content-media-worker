@@ -26,6 +26,7 @@ interface DriveItem {
   name: string;
   size?: number;
   deleted?: unknown;
+  root?: unknown;
   file?: { mimeType?: string };
   parentReference?: { id?: string; path?: string };
   video?: { duration?: number };
@@ -134,9 +135,10 @@ export class OneDrive implements MediaSource {
 
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
   async folderPath(folderId: string): Promise<string> {
-    const folder = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(folderId)}?$select=id,name,parentReference`);
-    // The drive root itself has no parent path.
-    if (!folder.parentReference?.path) return '/';
+    const folder = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(folderId)}?$select=id,name,parentReference,root`);
+    // Only the drive root has the root facet; a missing parent path alone proves nothing.
+    if (folder.root) return '/';
+    if (!folder.name || !folder.parentReference?.path) throw new Error('OneDrive returned no current location');
     return `${parentFolder(folder.parentReference.path)}/${folder.name}`.replace(/^\/{2,}/, '/');
   }
 
