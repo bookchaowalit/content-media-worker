@@ -334,6 +334,7 @@ export async function runTick(deps: PipelineDeps): Promise<TickResult> {
             log('media.summary_skipped', { item_id: id, reason: 'source file is gone' });
           } else if (summary === null) {
             summary = await deps.summarizer.summarize({ ...route, file_name: job.item.name, transcript });
+            await save({}); // Keep the confirmed folder first: output retries use it.
             await deps.kv.put(summaryKey(id), summary);
           }
           await deps.sink.write(job.item, buildOutputs(job.item.name, job.decision, job.provider_id, transcript, summary));

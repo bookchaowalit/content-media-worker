@@ -48,6 +48,11 @@ function parentFolder(path: string): string {
   return decodeURIComponent(path.replace(/^\/drive(?:s\/[^/]+)?\/root:?/, ''));
 }
 
+function nullIfNotFound(error: unknown): null {
+  if (isNotFound(error)) return null;
+  throw error;
+}
+
 export function toMediaItem(item: DriveItem): MediaItem | null {
   if (item.deleted || !item.file || !MEDIA_MIME.test(item.file.mimeType || '')) return null;
   const durationMs = item.video?.duration ?? item.audio?.duration;
@@ -111,25 +116,35 @@ export class OneDrive implements MediaSource {
       const link = latest['@odata.deltaLink'];
       return { items: [], commit: async () => { if (link) await this.options.kv.put(DELTA_KEY, link); } };
     }
-    const items: MediaItem[] = [];
+    // Graph may repeat an item; only its last entry counts, including a deletion.
+    const latest = new Map<string, DriveItem>();
     let next: string | undefined = saved || folder;
     let deltaLink: string | undefined;
-    // Delta responses omit parentReference.path, but routing depends on the
-    // folder (Meetings / Edit / Content), so resolve each parent once per run.
-    const folderPaths = new Map<string, string>();
     for (let page = 0; next && page < 50; page += 1) {
       const body: { value?: DriveItem[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await this.graph(next);
-      for (const item of body.value || []) {
-        const media = toMediaItem(item);
-        if (!media) continue;
-        if (!item.parentReference?.path && media.parent_id) {
-          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
-          media.folder_path = folderPaths.get(media.parent_id)!;
-        }
-        items.push(media);
-      }
+      for (const item of body.value || []) latest.set(item.id, item);
       next = body['@odata.nextLink'];
       deltaLink = body['@odata.deltaLink'] ?? deltaLink;
+    }
+    const items: MediaItem[] = [];
+    // Delta responses omit parentReference.path, but routing depends on the
+    // folder (Meetings / Edit / Content), so resolve each parent once per run.
+    const folderPaths = new Map<string, string | null>();
+    for (const item of latest.values()) {
+      const media = toMediaItem(item);
+      if (!media) continue;
+      if (!item.parentReference?.path && media.parent_id) {
+        if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id).catch(nullIfNotFound));
+        const path = folderPaths.get(media.parent_id) ?? null;
+        if (path === null) {
+          // The folder is gone: the file was deleted with it or moved, so ask for the file itself.
+          const current = await this.currentItem(media).catch(nullIfNotFound);
+          if (current && this.isWatched(current)) items.push(current);
+          continue;
+        }
+        media.folder_path = path;
+      }
+      items.push(media);
     }
     return { items, commit: async () => { if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink); } };
   }

@@ -398,6 +398,49 @@ test('OneDrive keeps its cursor while a folder is unconfirmed and stores it as a
   assert.equal(await kv.get('onedrive:delta_link'), cursor('CURSOR2'));
 });
 
+test('OneDrive uses the last delta entry and asks for the file when its folder is gone', async () => {
+  const file = (id: string, parent: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: parent } });
+  const fixture = fakeFetch([
+    [/GET .*\/me\/drive\/items\/moved\?/, () => ({ id: 'moved', name: 'moved.mp4', parentReference: { id: 'P1' } })],
+    [/GET .*\/me\/drive\/items\/outside\?/, () => ({ id: 'outside', name: 'outside.mp4', parentReference: { id: 'P2' } })],
+    [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Personal', parentReference: { path: '/drive/root:' } })],
+    ...oneDriveHandlers([
+      file('repeated', 'P2'), file('removed', 'P1'), file('moved', 'P9'), file('outside', 'P9'), file('deleted', 'P9'),
+      file('repeated', 'P1'), { id: 'removed', name: 'removed.mp4', deleted: {} },
+    ]),
+  ]);
+  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
+  const { items } = await new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }).listChanges();
+  assert.deepEqual(items.map(item => [item.id, item.folder_path]), [['repeated', '/Transcribe/Meetings'], ['moved', '/Transcribe/Meetings']]);
+});
+
+test('an output retry after a failed done save goes to the same confirmed folder', async () => {
+  let interrupt = true;
+  class InterruptedKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      if (interrupt && key === 'job:V1' && value.includes('"status":"done"')) {
+        interrupt = false;
+        throw new Error('fixture state write interrupted');
+      }
+      return super.put(key, value);
+    }
+  }
+  const fixture = await outputJob(new InterruptedKv());
+  const parents: string[] = [];
+  const deps = {
+    ...fixture.deps,
+    source: { ...fixture.deps.source, currentItem: async (item: MediaItem) => ({ ...item, parent_id: 'P-new' }) },
+    sink: { id: 'fixture', async write(item: MediaItem) { parents.push(item.parent_id); } },
+  };
+  await assert.rejects(runTick(deps), /interrupted/);
+  await runTick(deps);
+  assert.deepEqual(parents, ['P-new', 'P-new']);
+  assert.equal(fixture.summaries(), 1);
+});
+
 test('a job whose file left the watched folder is blocked before transcription and before summary', async () => {
   const { fetch, calls } = fakeFetch([
     [/GET .*\/me\/drive\/items\/V1\?/, () => ({ id: 'V1', name: MEETING_ITEM.name, parentReference: { id: 'P2' } })],
