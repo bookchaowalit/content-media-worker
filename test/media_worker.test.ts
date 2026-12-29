@@ -389,7 +389,9 @@ test('OneDrive keeps its cursor while a folder is unconfirmed and stores it as a
   await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
   await kv.put('onedrive:delta_link', cursor('CURSOR1'));
   const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
-  await assert.rejects(drive.listChanges(), /no current location/);
+  const partial = await drive.listChanges(); // the unresolved file is left out, the others are not held up
+  assert.deepEqual([partial.items.map(item => item.id), partial.unresolved], [['V1'], 1]);
+  await partial.commit();
   assert.equal(await kv.get('onedrive:delta_link'), cursor('CURSOR1'));
   folder = { ...folder, parentReference: { path: '/drive/root:/Transcribe' } };
   const changes = await drive.listChanges();
@@ -594,6 +596,69 @@ test('blocked transcripts do not take the slots of jobs that can run', async () 
   await kv.put('jobs:active', JSON.stringify(['V1', 'V2']));
   assert.equal((await runTick(deps)).done, 1);
   assert.ok(await kv.get('transcript:V1'));
+});
+
+test('a file moved while its URL is fetched or its state is saved is not sent to transcription', async () => {
+  for (const during of ['download URL', 'state save'] as const) {
+    let folder = '/Transcribe/Meetings';
+    class MovingKv extends MemoryKv {
+      override async put(key: string, value: string) {
+        await super.put(key, value);
+        if (during === 'state save' && key === 'job:V1' && value.includes('"status":"submitting"')) folder = '/Transcribe/HR';
+      }
+    }
+    const kv = new MovingKv();
+    const fixture = await outputJob(kv);
+    await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status: 'queued' }));
+    await kv.delete('transcript:V1');
+    let submits = 0;
+    await runTick({
+      ...fixture.deps,
+      privacyFolders: parsePrivacyFolders('/Transcribe/Meetings=internal;/Transcribe/HR=restricted'),
+      source: {
+        ...fixture.deps.source,
+        currentItem: async (item: MediaItem) => ({ ...item, folder_path: folder }),
+        async mediaUrl() { if (during === 'download URL') folder = '/Transcribe/HR'; return 'https://media.test/V1'; },
+      },
+      sttFactory: id => ({ id, async submit() { submits += 1; return { kind: 'job', jobId: 'J' }; }, async poll() { return { state: 'pending' }; } }),
+    });
+    const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+    assert.deepEqual([submits, job.status, job.held], [0, 'blocked', false], during);
+    assert.equal(job.error, 'privacy_class restricted may not leave for an external transcription provider');
+  }
+});
+
+test('a location that cannot be confirmed just before transcription leaves the job queued', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status: 'queued' }));
+  let lookups = 0;
+  await runTick({
+    ...fixture.deps,
+    source: {
+      ...fixture.deps.source,
+      async currentItem(item: MediaItem) { if ((lookups += 1) === 2) throw new ProviderHttpError('microsoft-graph', 503, true); return item; },
+      async mediaUrl() { return 'https://media.test/V1'; },
+    },
+    sttFactory: id => ({ id, async submit() { throw new Error('must not submit'); }, async poll() { return { state: 'pending' }; } }),
+  });
+  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.deepEqual([lookups, job.status, job.attempts], [2, 'queued', 0]);
+});
+
+test('a held job keeps its transcript when the file and its folder are both gone', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await runTick({ ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') });
+  const missing = async () => { throw new ProviderHttpError('microsoft-graph', 404, false); };
+  const gone = { ...fixture.deps, source: { ...fixture.deps.source, currentItem: missing }, sink: { id: 'onedrive', write: missing } };
+  for (let tick = 0; tick < 8; tick += 1) await runTick(gone);
+  assert.notEqual((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'failed');
+  assert.ok(await kv.get('transcript:V1'));
+  await runTick(fixture.deps);
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+  assert.equal(fixture.writes(), 1);
 });
 
 test('an invalid privacy setting is reported by name only', () => {

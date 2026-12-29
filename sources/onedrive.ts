@@ -107,7 +107,7 @@ export class OneDrive implements MediaSource {
     return requestJson<T>(this.options.fetch, url.startsWith('http') ? url : `${GRAPH}${url}`, { ...init, headers }, { label: 'microsoft-graph' });
   }
 
-  async listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }> {
+  async listChanges(): Promise<{ items: MediaItem[]; unresolved?: number; commit: () => Promise<void> }> {
     const saved = await this.options.kv.get(DELTA_KEY);
     const folder = `/me/drive/root:${encodePath(this.options.rootPath)}:/delta`;
     if (!saved && !this.options.backfill) {
@@ -130,23 +130,29 @@ export class OneDrive implements MediaSource {
     // Delta responses omit parentReference.path, but routing depends on the
     // folder (Meetings / Edit / Content), so resolve each parent once per run.
     const folderPaths = new Map<string, string | null>();
+    let unresolved = 0;
     for (const item of latest.values()) {
       const media = toMediaItem(item);
       if (!media) continue;
       if (!item.parentReference?.path && media.parent_id) {
-        if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id).catch(nullIfNotFound));
-        const path = folderPaths.get(media.parent_id) ?? null;
-        if (path === null) {
-          // The folder is gone: the file was deleted with it or moved, so ask for the file itself.
-          const current = await this.currentItem(media).catch(nullIfNotFound);
-          if (current && this.isWatched(current)) items.push(current);
+        try {
+          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id).catch(nullIfNotFound));
+          const path = folderPaths.get(media.parent_id) ?? null;
+          if (path === null) {
+            // The folder is gone: the file was deleted with it or moved, so ask for the file itself.
+            const current = await this.currentItem(media).catch(nullIfNotFound);
+            if (current && this.isWatched(current)) items.push(current);
+            continue;
+          }
+          media.folder_path = path;
+        } catch {
+          unresolved += 1; // Not passed on without a confirmed folder; the kept cursor brings it back.
           continue;
         }
-        media.folder_path = path;
       }
       items.push(media);
     }
-    return { items, commit: async () => { if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink); } };
+    return { items, unresolved, commit: async () => { if (deltaLink && !unresolved) await this.options.kv.put(DELTA_KEY, deltaLink); } };
   }
 
   /** Whether the item's folder is the watched root or inside it. */

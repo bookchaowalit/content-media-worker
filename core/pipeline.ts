@@ -27,7 +27,7 @@ export interface JobRecord {
   provider_job_id: string | null;
   attempts: number;
   error: string | null;
-  /** Blocked after transcription: the transcript is kept until the file is allowed to leave. */
+  /** Was blocked after transcription: the transcript is kept until the outputs are written. */
   held?: boolean;
   created_at: string;
   updated_at: string;
@@ -184,6 +184,7 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
 
     // 1. Discover.
     const changes = await deps.source.listChanges();
+    if (changes.unresolved) log('media.discovery_pending', { unresolved: changes.unresolved });
     for (const item of changes.items) {
       const existing = activeJobs.get(item.id) ?? await getJson<JobRecord>(deps.kv, jobKey(item.id));
       if (existing) {
@@ -281,6 +282,7 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
         // Check before media or transcript leaves: the job may predate this rule, a stricter setting or a move.
         const confirmLocation = async (): Promise<'ok' | 'gone' | 'stop'> => {
           let gone = false;
+          const beforeTranscript = job.status === 'queued' || job.status === 'submitting';
           try {
             job.item = await deps.source.currentItem(job.item);
           } catch (error) {
@@ -288,11 +290,11 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
             // keeps the job and its transcript for a later tick and does not use up the retry budget.
             if (!isNotFound(error)) {
               const reason = `source: ${errorSummary(error)}`;
-              await save({ error: reason });
+              await save({ status: beforeTranscript ? 'queued' : job.status, error: reason });
               log('media.location_pending', { item_id: id, status: job.status, reason });
               return 'stop';
             }
-            if (job.status === 'queued') {
+            if (beforeTranscript) {
               await fail(`source: ${errorSummary(error)}`, false, false);
               return 'stop';
             }
@@ -302,10 +304,10 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
           const watched = deps.source.isWatched?.(job.item) ?? true;
           if (!gone && (!watched || !registry.policy.external_privacy_classes.includes(privacyClass))) {
             const subject = watched ? `privacy_class ${privacyClass}` : 'a file moved out of the watched folder';
-            const reason = `${subject} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
+            const reason = `${subject} may not leave for an external ${beforeTranscript ? 'transcription' : 'summary'} provider`;
             // A finished transcript cannot be made again for free: hold the job instead of ending it.
-            const held = job.status !== 'queued';
-            const known = job.held;
+            const held = !beforeTranscript;
+            const known = job.status === 'blocked';
             await save({ status: 'blocked', error: reason, held, decision: { ...job.decision, blocked_reason: reason } });
             if (!known) log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
             if (!held) await finishTerminal(job);
@@ -317,7 +319,7 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
           if ((await confirmLocation()) === 'stop') continue;
           // Allowed now (or the source is gone): the next tick goes on from the saved transcript.
           const { blocked_reason: _lifted, ...decision } = job.decision;
-          await save({ status: 'transcribed', error: null, held: undefined, decision });
+          await save({ status: 'transcribed', error: null, decision }); // Still marked held: see the catch below.
           log('media.unblocked', { item_id: id });
           continue;
         }
@@ -340,6 +342,8 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
             continue;
           }
           await save({ status: 'submitting' });
+          // Ask again with nothing slow left to do: the file may have moved while the URL was fetched or the state saved.
+          if ((await confirmLocation()) !== 'ok') continue;
           const language = job.decision.language.value === 'th' || job.decision.language.value === 'en' ? job.decision.language.value : null;
           const outcome = await stt.submit({ mediaUrl, model: provider.model, language, diarization: job.decision.content_kind.value === 'meeting' });
           if (outcome.kind === 'job') {
@@ -400,6 +404,12 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
         if ((job.status === 'transcribed' || job.status === 'blocked') && typeof error === 'object' && error !== null && stateErrors.has(error)) {
           // The state store failed, not the job: a final failure would delete the finished transcript.
           log('media.state_pending', { item_id: id, status: job.status });
+          continue;
+        }
+        if (job.status === 'transcribed' && job.held && isNotFound(error)) {
+          // The file and its folder can disappear together. A transcript that was held is never dropped for that.
+          await save({ status: 'blocked', error: errorSummary(error) });
+          log('media.output_pending', { item_id: id });
           continue;
         }
         await fail(errorSummary(error), isRetryable(error));
