@@ -3,6 +3,7 @@ import { UpstashKv } from '../state/kv.js';
 import type { WorkerEnv } from '../stt/index.js';
 import { createGatewaySummarizer } from '../summarize/gateway.js';
 import type { PipelineDeps } from './pipeline.js';
+import { parsePrivacyFolders } from './privacy.js';
 import type { FetchLike, KeyValueStore, OutputSink, WorkerLog } from './types.js';
 
 function required(env: WorkerEnv, name: string): string {
@@ -37,6 +38,11 @@ export function configurationProblems(env: WorkerEnv): string[] {
   for (const name of ['ONEDRIVE_CLIENT_ID', 'AI_GATEWAY_URL', 'AI_GATEWAY_TOKEN']) {
     if (!(env[name] || '').trim()) problems.push(`${name} is not set`);
   }
+  try {
+    parsePrivacyFolders(env.MEDIA_PRIVACY_FOLDERS);
+  } catch {
+    problems.push('MEDIA_PRIVACY_FOLDERS is invalid');
+  }
   return problems;
 }
 
@@ -70,6 +76,7 @@ export function buildPipelineDeps(options: {
     env,
     fetch: options.fetch,
     log: options.log,
+    privacyFolders: parsePrivacyFolders(env.MEDIA_PRIVACY_FOLDERS),
     maxJobsPerTick: intEnv(env, 'MEDIA_MAX_JOBS_PER_TICK', 5, 1, 50),
     maxAttempts: intEnv(env, 'MEDIA_MAX_ATTEMPTS', 5, 1, 20),
     summarizer: createGatewaySummarizer({

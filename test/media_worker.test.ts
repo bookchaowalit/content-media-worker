@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { configurationProblems, selectKv } from '../core/config.js';
 import { errorSummary, isRetryable, ProviderHttpError, requestJson } from '../core/http.js';
 import { JOB_RECORD_CONTRACT, runTick, type JobRecord } from '../core/pipeline.js';
+import { parsePrivacyFolders } from '../core/privacy.js';
 import { joinTokens, segmentWords, toSrt } from '../core/transcript.js';
 import type { FetchLike, MediaItem, OutputFile, OutputSink, Transcript } from '../core/types.js';
 import { OneDrive, ONEDRIVE_REFRESH_KEY, toMediaItem } from '../sources/onedrive.js';
@@ -130,7 +131,7 @@ function oneDriveHandlers(deltaItems: unknown[]): Array<[RegExp, Handler]> {
     [/GET .*\/delta\?token=latest/, () => ({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1' })],
     [/GET .*token=CURSOR1/, () => ({ value: deltaItems, '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR2' })],
     [/GET .*token=CURSOR2/, () => ({ value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR2' })],
-    [/GET .*\/me\/drive\/items\/V1\?\$select=/, () => ({ id: 'V1', '@microsoft.graph.downloadUrl': SIGNED_URL })],
+    [/GET .*\/me\/drive\/items\/V1\?\$select=/, call => (call.url.includes('downloadUrl') ? { id: 'V1', '@microsoft.graph.downloadUrl': SIGNED_URL } : { id: 'V1', name: deltaItems.map(item => (item as { name: string }).name)[0], parentReference: { id: 'P1' } })],
     [/GET .*\/me\/drive\/items\/P1\?\$select=/, () => ({ id: 'P1', name: 'Meetings', parentReference: { path: '/drive/root:/Transcribe' } })],
     [/PUT .*\/me\/drive\/items\/P1:/, () => ({ id: 'out' })],
   ];
@@ -226,6 +227,448 @@ test('pipeline runs OneDrive → Speechmatics → gateway summary → OneDrive w
   for (const marker of ['SIGNED-DOWNLOAD-MARKER', GATEWAY_TOKEN, PROVIDER_KEY]) assert.equal(everything.includes(marker), false, marker);
 });
 
+async function privacyTick(items: Array<Partial<MediaItem> & { id: string }>, setting?: string, seed?: (kv: MemoryKv) => Promise<void>, currentItem = async (item: MediaItem) => item) {
+  const submitted: string[] = [];
+  const logs: Array<Record<string, unknown>> = [];
+  const kv = new MemoryKv();
+  await seed?.(kv);
+  const result = await runTick({
+    source: {
+      id: 'fixture',
+      async listChanges() {
+        return { items: items.map(item => ({ name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600, ...item })), async commit() {} };
+      },
+      currentItem,
+      async mediaUrl(item) { return `https://media.test/${item.id}`; },
+    },
+    sink: { id: 'noop', async write() {} },
+    summarizer: { summarize: async () => 'summary' },
+    kv, env: { SPEECHMATICS_API_KEY: 'k' },
+    fetch: async () => { throw new Error('unexpected network call'); },
+    log: (event, fields = {}) => logs.push({ event, ...fields }),
+    maxJobsPerTick: 50,
+    privacyFolders: parsePrivacyFolders(setting),
+    sttFactory: id => ({
+      id,
+      async submit(request) { submitted.push(request.mediaUrl.split('/').pop()!); return { kind: 'job', jobId: 'J' }; },
+      async poll() { return { state: 'pending' }; },
+    }),
+  });
+  const job = async (id: string) => JSON.parse((await kv.get(`job:${id}`))!) as JobRecord;
+  return { result, submitted, logs, job };
+}
+
+test('an unmapped file is private and is blocked before any provider call', async () => {
+  const { result, submitted, logs, job } = await privacyTick([
+    { id: 'plain' },
+    { id: 'clip', folder_path: '/Transcribe/Content' },
+    { id: 'long', duration_seconds: 7200 }, // only guessed to be a meeting
+  ]);
+  assert.deepEqual(submitted, []);
+  assert.equal(result.active, 0);
+  for (const id of ['plain', 'clip', 'long']) {
+    const record = await job(id);
+    assert.equal(record.status, 'blocked');
+    assert.equal(record.error, 'privacy_class private may not leave for an external transcription provider');
+    assert.equal(record.provider_id, null);
+  }
+  assert.equal(logs[0].privacy_class, 'private');
+  assert.match(String(logs[0].reason), /privacy_class private/);
+});
+
+test('a mapped folder sets the class for its subfolders; the closest folder wins', async () => {
+  const { submitted, job } = await privacyTick([
+    { id: 'mapped', folder_path: '/transcribe/content/2026' },
+    { id: 'sibling', folder_path: '/Transcribe/Content-drafts' },
+    { id: 'nested', folder_path: '/Transcribe/Content/Family' },
+    { id: 'hr', folder_path: '/Transcribe/Meetings/HR', name: 'Weekly meeting.mp4' },
+  ], '/Transcribe/Content/=public; /Transcribe/Content/Family=private;/Transcribe/Meetings/HR=restricted');
+  assert.deepEqual(submitted, ['mapped']);
+  assert.equal((await job('mapped')).status, 'submitted');
+  for (const id of ['sibling', 'nested', 'hr']) assert.equal((await job(id)).status, 'blocked');
+  assert.match((await job('hr')).error!, /privacy_class restricted/);
+});
+
+test('recognized meetings are still sent without any privacy setting', async () => {
+  const { submitted, logs } = await privacyTick([
+    { id: 'folder', folder_path: '/Transcribe/Meetings' },
+    { id: 'tag', name: 'x [meeting].mp4' },
+    { id: 'name', name: 'Weekly sync.mp4' },
+  ]);
+  assert.deepEqual(submitted.sort(), ['folder', 'name', 'tag']);
+  assert.ok(logs.filter(entry => entry.event === 'media.discovered').every(entry => entry.privacy_class === 'internal'));
+});
+
+test('a job queued before the privacy rule is blocked instead of submitted', async () => {
+  const item: MediaItem = { id: 'old', name: 'holiday.mp4', parent_id: 'P', folder_path: '/Transcribe', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 600 };
+  const { result, submitted, job } = await privacyTick([], undefined, async kv => {
+    const decision = decideMediaRoute({ file_name: item.name }, { env: { SPEECHMATICS_API_KEY: 'k' } });
+    const at = '2026-12-03T03:00:00.000Z';
+    await kv.put('jobs:active', JSON.stringify([item.id]));
+    await kv.put('job:old', JSON.stringify({
+      contract: JOB_RECORD_CONTRACT, item, status: 'queued', decision, provider_id: 'speechmatics-enhanced',
+      fallback_provider_ids: [], provider_job_id: null, attempts: 0, error: null, created_at: at, updated_at: at,
+    } satisfies JobRecord));
+  });
+  assert.deepEqual(submitted, []);
+  assert.equal(result.active, 0);
+  assert.equal((await job('old')).status, 'blocked');
+  assert.match((await job('old')).error!, /privacy_class private/);
+});
+
+test('a file whose folder became restricted after discovery is blocked by its current folder', async () => {
+  const { submitted, job } = await privacyTick([{ id: 'moved', folder_path: '/Transcribe/Content' }],
+    '/Transcribe/Content=public;/Transcribe/Private=restricted', undefined,
+    async item => ({ ...item, folder_path: '/Transcribe/Private' }));
+  assert.deepEqual(submitted, []);
+  assert.equal((await job('moved')).status, 'blocked');
+  assert.equal((await job('moved')).item.folder_path, '/Transcribe/Private');
+});
+
+test('nothing is sent while the current location cannot be confirmed', async () => {
+  const unavailable = async () => { throw new ProviderHttpError('microsoft-graph', 503, true); };
+  const { submitted, job } = await privacyTick([{ id: 'a', folder_path: '/Transcribe/Content' }], '/=public', undefined, unavailable);
+  assert.deepEqual(submitted, []);
+  assert.equal((await job('a')).status, 'queued');
+  assert.equal((await job('a')).attempts, 0); // waiting does not use up the retry budget
+
+  const fixture = await outputJob(new MemoryKv());
+  await runTick({ ...fixture.deps, source: { ...fixture.deps.source, currentItem: unavailable } });
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+});
+
+test('a cached summary is written to the last confirmed folder without asking the source again', async () => {
+  for (const sinkId of ['fixture', 'file']) { // next to the source, and outside it
+    const kv = new MemoryKv();
+    const fixture = await outputJob(kv);
+    const folders: string[] = [];
+    let folder = { parent_id: 'P-new', folder_path: '/Transcribe/New' };
+    let lookups = 0;
+    const deps = {
+      ...fixture.deps,
+      source: { ...fixture.deps.source, async currentItem(item: MediaItem) { lookups += 1; return { ...item, ...folder }; } },
+      sink: {
+        id: sinkId,
+        async write(item: MediaItem) {
+          folders.push(`${item.parent_id}:${item.folder_path}`);
+          if (folders.length === 1) throw new ProviderHttpError('microsoft-graph', 503, true);
+        },
+      },
+    };
+    await runTick(deps);
+    folder = { parent_id: 'P-other', folder_path: '/Personal' }; // moved out after the failed write
+    await runTick(deps);
+    assert.deepEqual(folders, ['P-new:/Transcribe/New', 'P-new:/Transcribe/New']);
+    assert.deepEqual([lookups, fixture.summaries()], [2, 1]); // both before the summary
+    assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+  }
+});
+
+test('a transcribed job keeps its transcript while its location is unconfirmed, then finishes', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const unresolved = async () => { throw new Error('OneDrive returned no current location'); };
+  const waiting = { ...fixture.deps, source: { ...fixture.deps.source, currentItem: unresolved } };
+  for (let tick = 0; tick < 7; tick += 1) await runTick(waiting); // more than maxAttempts
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'transcribed');
+  assert.ok(await kv.get('transcript:V1'));
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+  await runTick(fixture.deps);
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1]);
+});
+
+test('OneDrive keeps its cursor while a folder is unconfirmed and stores it as a plain URL', async () => {
+  let folder: Record<string, unknown> = { id: 'P9', name: 'Later' };
+  const file = (id: string, parent: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: parent } });
+  const { fetch } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/P9\?/, () => folder],
+    ...oneDriveHandlers([file('late', 'P9'), file('V1', 'P1')]),
+  ]);
+  const cursor = (name: string) => `https://graph.microsoft.com/v1.0/me/drive/root/delta?token=${name}`;
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', cursor('CURSOR1'));
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const partial = await drive.listChanges(); // the unresolved file is left out, the others are not held up
+  assert.deepEqual([partial.items.map(item => item.id), partial.unresolved], [['V1'], 1]);
+  await partial.commit();
+  assert.equal(await kv.get('onedrive:delta_link'), cursor('CURSOR1'));
+  folder = { ...folder, parentReference: { path: '/drive/root:/Transcribe' } };
+  const changes = await drive.listChanges();
+  assert.deepEqual(changes.items.map(item => [item.id, item.folder_path]), [['late', '/Transcribe/Later'], ['V1', '/Transcribe/Meetings']]);
+  await changes.commit();
+  assert.equal(await kv.get('onedrive:delta_link'), cursor('CURSOR2'));
+});
+
+test('OneDrive uses the last delta entry and asks for the file when its folder is gone', async () => {
+  const file = (id: string, parent: string) => ({ id, name: `${id}.mp4`, file: { mimeType: 'video/mp4' }, parentReference: { id: parent } });
+  const fixture = fakeFetch([
+    [/GET .*\/me\/drive\/items\/moved\?/, () => ({ id: 'moved', name: 'moved.mp4', parentReference: { id: 'P1' } })],
+    [/GET .*\/me\/drive\/items\/outside\?/, () => ({ id: 'outside', name: 'outside.mp4', parentReference: { id: 'P2' } })],
+    [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Personal', parentReference: { path: '/drive/root:' } })],
+    ...oneDriveHandlers([
+      file('repeated', 'P2'), file('removed', 'P1'), file('moved', 'P9'), file('outside', 'P9'), file('deleted', 'P9'),
+      file('repeated', 'P1'), { id: 'removed', name: 'removed.mp4', deleted: {} },
+    ]),
+  ]);
+  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/(P9|deleted)\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  await kv.put('onedrive:delta_link', 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=CURSOR1');
+  const { items } = await new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }).listChanges();
+  assert.deepEqual(items.map(item => [item.id, item.folder_path]), [['repeated', '/Transcribe/Meetings'], ['moved', '/Transcribe/Meetings']]);
+});
+
+test('a file moved to a restricted folder while its location is saved is not summarized', async () => {
+  let folder = '/Transcribe/Meetings';
+  class MovingKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      await super.put(key, value);
+      if (armed && key === 'job:V1') folder = '/Transcribe/HR';
+    }
+  }
+  let armed = false;
+  const kv = new MovingKv();
+  const fixture = await outputJob(kv);
+  armed = true;
+  await runTick({
+    ...fixture.deps,
+    privacyFolders: parsePrivacyFolders('/Transcribe/Meetings=internal;/Transcribe/HR=restricted'),
+    source: { ...fixture.deps.source, currentItem: async (item: MediaItem) => ({ ...item, folder_path: folder }) },
+  });
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'blocked');
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+});
+
+test('an output retry after a failed done save goes to the same confirmed folder', async () => {
+  let interrupt = true;
+  class InterruptedKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      if (interrupt && key === 'job:V1' && value.includes('"status":"done"')) {
+        interrupt = false;
+        throw new Error('fixture state write interrupted');
+      }
+      return super.put(key, value);
+    }
+  }
+  const fixture = await outputJob(new InterruptedKv());
+  const parents: string[] = [];
+  const deps = {
+    ...fixture.deps,
+    source: { ...fixture.deps.source, currentItem: async (item: MediaItem) => ({ ...item, parent_id: 'P-new' }) },
+    sink: { id: 'fixture', async write(item: MediaItem) { parents.push(item.parent_id); } },
+  };
+  await assert.rejects(runTick(deps), /interrupted/);
+  await runTick(deps);
+  assert.deepEqual(parents, ['P-new', 'P-new']);
+  assert.equal(fixture.summaries(), 1);
+});
+
+test('a job whose file left the watched folder is blocked before transcription and before summary', async () => {
+  const { fetch, calls } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/V1\?/, () => ({ id: 'V1', name: MEETING_ITEM.name, parentReference: { id: 'P2' } })],
+    [/GET .*\/me\/drive\/items\/P2\?/, () => ({ id: 'P2', name: 'Meetings', parentReference: { path: '/drive/root:/Personal' } })],
+    ...oneDriveHandlers([]),
+  ]);
+  for (const status of ['queued', 'transcribed'] as const) {
+    const kv = new MemoryKv();
+    const fixture = await outputJob(kv);
+    await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status }));
+    await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+    await runTick({ ...fixture.deps, source: new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' }) });
+    const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+    assert.equal(job.status, 'blocked');
+    assert.match(job.error!, /moved out of the watched folder/);
+    assert.equal(Boolean(await kv.get('transcript:V1')), status === 'transcribed');
+    assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
+  }
+  assert.ok(calls.every(call => !call.url.includes('downloadUrl')));
+});
+
+test('OneDrive does not report a file as deleted when only its folder is missing', async () => {
+  const fixture = fakeFetch([
+    [/GET .*\/me\/drive\/items\/F1\?/, () => ({ id: 'F1', name: 'new.mp4', parentReference: { id: 'P9' } })],
+    ...oneDriveHandlers([]),
+  ]);
+  const fetch: typeof fixture.fetch = async (url, init) => (/\/items\/P9\?/.test(url) ? new Response(null, { status: 404 }) : fixture.fetch(url, init));
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const item: MediaItem = { id: 'F1', name: 'old.mp4', parent_id: 'P0', folder_path: '/Old', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 1 };
+  await assert.rejects(drive.currentItem(item), /no current location/);
+});
+
+test('OneDrive resolves the current folder and keeps percent signs in folder names', async () => {
+  let folder = { id: 'P9', name: 'A%20B', parentReference: { path: '/drive/root:/My%20Files' } };
+  const { fetch } = fakeFetch([
+    [/GET .*\/me\/drive\/items\/F1\?/, () => ({ id: 'F1', name: 'new.mp4', parentReference: { id: 'P9' } })],
+    [/GET .*\/me\/drive\/items\/F2\?/, () => ({ id: 'F2' })],
+    [/GET .*\/me\/drive\/items\/P9\?/, () => folder],
+    ...oneDriveHandlers([]),
+  ]);
+  const kv = new MemoryKv();
+  await kv.put(ONEDRIVE_REFRESH_KEY, 'fixture-refresh');
+  const drive = new OneDrive({ clientId: 'client', kv, fetch, rootPath: '/Transcribe' });
+  const item: MediaItem = { id: 'F1', name: 'old.mp4', parent_id: 'P0', folder_path: '/Old', mime_type: 'video/mp4', size_bytes: 1, duration_seconds: 1 };
+  assert.deepEqual(await drive.currentItem(item), { ...item, name: 'new.mp4', parent_id: 'P9', folder_path: '/My Files/A%20B' });
+  folder = { ...folder, name: '100%' };
+  assert.equal(await drive.folderPath('P9'), '/My Files/100%');
+  await assert.rejects(drive.currentItem({ ...item, id: 'F2' }), /no current location/);
+  folder = { id: 'P9', name: 'Private' } as typeof folder; // incomplete metadata is not the drive root
+  await assert.rejects(drive.currentItem(item), /no current location/);
+  folder = { id: 'P9', name: 'root', root: {} } as unknown as typeof folder;
+  assert.equal(await drive.folderPath('P9'), '/');
+});
+
+test('finished work is still written after the source is deleted', async () => {
+  const gone = async () => { throw new ProviderHttpError('microsoft-graph', 404, false); };
+  for (const cached of [true, false]) {
+    const kv = new MemoryKv();
+    const fixture = await outputJob(kv);
+    if (cached) await kv.put('summary:V1', 'cached summary');
+    let types: string[] = [];
+    await runTick({
+      ...fixture.deps,
+      source: { ...fixture.deps.source, currentItem: gone },
+      sink: { id: 'file', async write(_item: MediaItem, files: OutputFile[]) { types = files.map(file => file.name.split('.').slice(-2).join('.')); } },
+    });
+    // Without a cached summary the transcript is kept, but it is not sent to the summary provider.
+    assert.deepEqual(types, [...(cached ? ['summary.md'] : []), 'transcript.srt', 'transcript.json']);
+    assert.equal(fixture.summaries(), 0);
+    assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+  }
+});
+
+test('a transcribed job under a stricter setting keeps its transcript and finishes once the class is set', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const strict = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') };
+  for (let tick = 0; tick < 7; tick += 1) await runTick(strict); // more than maxAttempts
+  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.equal(job.status, 'blocked');
+  assert.equal(job.error, 'privacy_class private may not leave for an external summary provider');
+  assert.ok(await kv.get('transcript:V1'));
+  assert.deepEqual([fixture.summaries(), fixture.writes(), fixture.reported.length], [0, 0, 0]);
+
+  const allowed = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=internal') };
+  await runTick(allowed);
+  await runTick(allowed);
+  const done = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.deepEqual([done.status, done.error, done.decision.blocked_reason], ['done', null, undefined]);
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1]);
+  assert.equal(await kv.get('transcript:V1'), null);
+  assert.deepEqual(JSON.parse((await kv.get('jobs:active'))!), []);
+});
+
+test('a blocked transcript survives a failed state write while the block is lifted', async () => {
+  let interrupt = false;
+  class InterruptedKv extends MemoryKv {
+    override async put(key: string, value: string) {
+      if (interrupt && key === 'job:V1') {
+        interrupt = false;
+        throw new Error('fixture state write interrupted');
+      }
+      return super.put(key, value);
+    }
+  }
+  const kv = new InterruptedKv();
+  const fixture = await outputJob(kv);
+  await runTick({ ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') });
+  interrupt = true;
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'blocked');
+  assert.ok(await kv.get('transcript:V1'));
+  await runTick(fixture.deps);
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+});
+
+test('blocked transcripts do not take the slots of jobs that can run', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const deps = { ...fixture.deps, maxJobsPerTick: 1, privacyFolders: parsePrivacyFolders('/=private') };
+  await runTick(deps);
+  const blocked = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  const other = { ...blocked, item: { ...blocked.item, id: 'V2' }, status: 'transcribed', held: undefined, updated_at: '2026-12-04T00:00:00.000Z' };
+  await kv.put('job:V2', JSON.stringify(other));
+  await kv.put('transcript:V2', (await kv.get('transcript:V1'))!);
+  await kv.put('summary:V2', 'cached summary');
+  await kv.put('jobs:active', JSON.stringify(['V1', 'V2']));
+  assert.equal((await runTick(deps)).done, 1);
+  assert.ok(await kv.get('transcript:V1'));
+});
+
+test('a file moved while its URL is fetched or its state is saved is not sent to transcription', async () => {
+  for (const during of ['download URL', 'state save'] as const) {
+    let folder = '/Transcribe/Meetings';
+    class MovingKv extends MemoryKv {
+      override async put(key: string, value: string) {
+        await super.put(key, value);
+        if (during === 'state save' && key === 'job:V1' && value.includes('"status":"submitting"')) folder = '/Transcribe/HR';
+      }
+    }
+    const kv = new MovingKv();
+    const fixture = await outputJob(kv);
+    await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status: 'queued' }));
+    await kv.delete('transcript:V1');
+    let submits = 0;
+    await runTick({
+      ...fixture.deps,
+      privacyFolders: parsePrivacyFolders('/Transcribe/Meetings=internal;/Transcribe/HR=restricted'),
+      source: {
+        ...fixture.deps.source,
+        currentItem: async (item: MediaItem) => ({ ...item, folder_path: folder }),
+        async mediaUrl() { if (during === 'download URL') folder = '/Transcribe/HR'; return 'https://media.test/V1'; },
+      },
+      sttFactory: id => ({ id, async submit() { submits += 1; return { kind: 'job', jobId: 'J' }; }, async poll() { return { state: 'pending' }; } }),
+    });
+    const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+    assert.deepEqual([submits, job.status, job.held], [0, 'blocked', false], during);
+    assert.equal(job.error, 'privacy_class restricted may not leave for an external transcription provider');
+  }
+});
+
+test('a location that cannot be confirmed just before transcription leaves the job queued', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await kv.put('job:V1', JSON.stringify({ ...JSON.parse((await kv.get('job:V1'))!), status: 'queued' }));
+  let lookups = 0;
+  await runTick({
+    ...fixture.deps,
+    source: {
+      ...fixture.deps.source,
+      async currentItem(item: MediaItem) { if ((lookups += 1) === 2) throw new ProviderHttpError('microsoft-graph', 503, true); return item; },
+      async mediaUrl() { return 'https://media.test/V1'; },
+    },
+    sttFactory: id => ({ id, async submit() { throw new Error('must not submit'); }, async poll() { return { state: 'pending' }; } }),
+  });
+  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.deepEqual([lookups, job.status, job.attempts], [2, 'queued', 0]);
+});
+
+test('a held job keeps its transcript when the file and its folder are both gone', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  await runTick({ ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') });
+  const missing = async () => { throw new ProviderHttpError('microsoft-graph', 404, false); };
+  const gone = { ...fixture.deps, source: { ...fixture.deps.source, currentItem: missing }, sink: { id: 'onedrive', write: missing } };
+  for (let tick = 0; tick < 8; tick += 1) await runTick(gone);
+  assert.notEqual((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'failed');
+  assert.ok(await kv.get('transcript:V1'));
+  await runTick(fixture.deps);
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+  assert.equal(fixture.writes(), 1);
+});
+
+test('an invalid privacy setting is reported by name only', () => {
+  const env = { ONEDRIVE_CLIENT_ID: 'c', AI_GATEWAY_URL: 'u', AI_GATEWAY_TOKEN: 't' };
+  for (const bad of ['/A=open', 'A=public', '/A', '=public', '/A=public;/a/=private']) {
+    assert.deepEqual(configurationProblems({ ...env, MEDIA_PRIVACY_FOLDERS: bad }), ['MEDIA_PRIVACY_FOLDERS is invalid'], bad);
+  }
+  assert.deepEqual(configurationProblems({ ...env, MEDIA_PRIVACY_FOLDERS: '/A=b=public;/=internal;' }), []);
+});
+
 test('a rejected provider falls back to the next ranked provider', async () => {
   // [th] routes to the Thai list, where Speechmatics ranks above ElevenLabs.
   const { fetch } = fakeFetch([
@@ -275,6 +718,7 @@ async function outputJob(kv: MemoryKv) {
   const deps = {
     source: {
       id: 'fixture', async listChanges() { return { items: [], async commit() {} }; },
+      async currentItem(item: MediaItem) { return item; },
       async mediaUrl() { throw new Error('unexpected provider submission'); },
     },
     sink: { id: 'fixture', async write() { writes += 1; } },
@@ -312,6 +756,43 @@ test('interrupted terminal state write leaves material for a safe output retry',
   assert.deepEqual(fixture.reported, [fixture.at]);
   assert.equal(await kv.get('transcript:V1'), null);
   assert.equal(await kv.get('summary:V1'), null);
+});
+
+test('one failed state read or write keeps a finished transcript and pays for one summary', async () => {
+  for (const broken of ['put job:V1', 'put summary:V1', 'get summary:V1', 'get transcript:V1']) {
+    let interrupt = false;
+    class InterruptedKv extends MemoryKv {
+      private check(step: string) {
+        if (!interrupt || step !== broken) return;
+        interrupt = false;
+        throw new Error('fixture state store interrupted');
+      }
+      override async get(key: string) {
+        this.check(`get ${key}`);
+        return super.get(key);
+      }
+      override async put(key: string, value: string) {
+        this.check(`put ${key}`);
+        return super.put(key, value);
+      }
+    }
+    const kv = new InterruptedKv();
+    const fixture = await outputJob(kv);
+    interrupt = true;
+    const first = await runTick(fixture.deps);
+    assert.equal(interrupt, false, broken);
+    assert.equal(first.failed, 0, broken);
+    if (broken === 'put summary:V1') {
+      assert.equal(first.done, 1); // Only the cache was lost; the outputs were written.
+    } else {
+      assert.equal(first.done, 0, broken);
+      const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+      assert.deepEqual([job.status, job.attempts], ['transcribed', 0], broken);
+      assert.ok(await kv.get('transcript:V1'), broken);
+      assert.equal((await runTick(fixture.deps)).done, 1, broken);
+    }
+    assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1], broken);
+  }
 });
 
 test('receipt or cleanup failure after commit stays terminal and retries without rewriting output', async () => {

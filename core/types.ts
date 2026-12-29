@@ -62,8 +62,15 @@ export interface MediaItem {
 
 export interface MediaSource {
   readonly id: string;
-  /** New or changed media since the last call; the cursor is persisted by the source. */
-  listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }>;
+  /**
+   * New or changed media since the last call; the cursor is persisted by the source. An item whose location cannot
+   * be confirmed is left out and counted in `unresolved`, and `commit` then keeps the cursor so it comes again.
+   */
+  listChanges(): Promise<{ items: MediaItem[]; unresolved?: number; commit: () => Promise<void> }>;
+  /** The item with its present name and folder; throws when they cannot be confirmed. */
+  currentItem(item: MediaItem): Promise<MediaItem>;
+  /** False when the item's folder is outside the part of the source this worker watches. */
+  isWatched?(item: MediaItem): boolean;
   /** Short-lived URL the transcription provider fetches directly. Never logged or stored. */
   mediaUrl(item: MediaItem): Promise<string>;
 }

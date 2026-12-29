@@ -1,4 +1,5 @@
-import { ProviderHttpError, request, requestJson } from '../core/http.js';
+import { isNotFound, ProviderHttpError, request, requestJson } from '../core/http.js';
+import { normalizeFolder } from '../core/privacy.js';
 import type { FetchLike, KeyValueStore, MediaItem, MediaSource, OutputFile, OutputSink } from '../core/types.js';
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -26,6 +27,7 @@ interface DriveItem {
   name: string;
   size?: number;
   deleted?: unknown;
+  root?: unknown;
   file?: { mimeType?: string };
   parentReference?: { id?: string; path?: string };
   video?: { duration?: number };
@@ -41,15 +43,24 @@ function encodePath(path: string): string {
   return clean.split('/').map(encodeURIComponent).join('/');
 }
 
+/** Drive-relative, decoded parent path; Graph percent-encodes paths but not names. */
+function parentFolder(path: string): string {
+  return decodeURIComponent(path.replace(/^\/drive(?:s\/[^/]+)?\/root:?/, ''));
+}
+
+function nullIfNotFound(error: unknown): null {
+  if (isNotFound(error)) return null;
+  throw error;
+}
+
 export function toMediaItem(item: DriveItem): MediaItem | null {
   if (item.deleted || !item.file || !MEDIA_MIME.test(item.file.mimeType || '')) return null;
-  const parentPath = (item.parentReference?.path || '').replace(/^\/drive\/root:?/, '') || '/';
   const durationMs = item.video?.duration ?? item.audio?.duration;
   return {
     id: item.id,
     name: item.name,
     parent_id: item.parentReference?.id || '',
-    folder_path: decodeURIComponent(parentPath),
+    folder_path: parentFolder(item.parentReference?.path || '') || '/',
     mime_type: item.file.mimeType || '',
     size_bytes: typeof item.size === 'number' ? item.size : null,
     duration_seconds: typeof durationMs === 'number' ? Math.round(durationMs / 1000) : null,
@@ -96,7 +107,7 @@ export class OneDrive implements MediaSource {
     return requestJson<T>(this.options.fetch, url.startsWith('http') ? url : `${GRAPH}${url}`, { ...init, headers }, { label: 'microsoft-graph' });
   }
 
-  async listChanges(): Promise<{ items: MediaItem[]; commit: () => Promise<void> }> {
+  async listChanges(): Promise<{ items: MediaItem[]; unresolved?: number; commit: () => Promise<void> }> {
     const saved = await this.options.kv.get(DELTA_KEY);
     const folder = `/me/drive/root:${encodePath(this.options.rootPath)}:/delta`;
     if (!saved && !this.options.backfill) {
@@ -105,36 +116,70 @@ export class OneDrive implements MediaSource {
       const link = latest['@odata.deltaLink'];
       return { items: [], commit: async () => { if (link) await this.options.kv.put(DELTA_KEY, link); } };
     }
-    const items: MediaItem[] = [];
+    // Graph may repeat an item; only its last entry counts, including a deletion.
+    const latest = new Map<string, DriveItem>();
     let next: string | undefined = saved || folder;
     let deltaLink: string | undefined;
-    // Delta responses omit parentReference.path, but routing depends on the
-    // folder (Meetings / Edit / Content), so resolve each parent once per run.
-    const folderPaths = new Map<string, string>();
     for (let page = 0; next && page < 50; page += 1) {
       const body: { value?: DriveItem[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await this.graph(next);
-      for (const item of body.value || []) {
-        const media = toMediaItem(item);
-        if (!media) continue;
-        if (!item.parentReference?.path && media.parent_id) {
-          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id));
-          media.folder_path = folderPaths.get(media.parent_id)!;
-        }
-        items.push(media);
-      }
+      for (const item of body.value || []) latest.set(item.id, item);
       next = body['@odata.nextLink'];
       deltaLink = body['@odata.deltaLink'] ?? deltaLink;
     }
-    return { items, commit: async () => { if (deltaLink) await this.options.kv.put(DELTA_KEY, deltaLink); } };
+    const items: MediaItem[] = [];
+    // Delta responses omit parentReference.path, but routing depends on the
+    // folder (Meetings / Edit / Content), so resolve each parent once per run.
+    const folderPaths = new Map<string, string | null>();
+    let unresolved = 0;
+    for (const item of latest.values()) {
+      const media = toMediaItem(item);
+      if (!media) continue;
+      if (!item.parentReference?.path && media.parent_id) {
+        try {
+          if (!folderPaths.has(media.parent_id)) folderPaths.set(media.parent_id, await this.folderPath(media.parent_id).catch(nullIfNotFound));
+          const path = folderPaths.get(media.parent_id) ?? null;
+          if (path === null) {
+            // The folder is gone: the file was deleted with it or moved, so ask for the file itself.
+            const current = await this.currentItem(media).catch(nullIfNotFound);
+            if (current && this.isWatched(current)) items.push(current);
+            continue;
+          }
+          media.folder_path = path;
+        } catch {
+          unresolved += 1; // Not passed on without a confirmed folder; the kept cursor brings it back.
+          continue;
+        }
+      }
+      items.push(media);
+    }
+    return { items, unresolved, commit: async () => { if (deltaLink && !unresolved) await this.options.kv.put(DELTA_KEY, deltaLink); } };
+  }
+
+  /** Whether the item's folder is the watched root or inside it. */
+  isWatched(item: MediaItem): boolean {
+    return `${normalizeFolder(item.folder_path)}/`.startsWith(`${normalizeFolder(`/${this.options.rootPath}`)}/`);
   }
 
   /** Drive-relative path of a folder, e.g. "/Transcribe/Meetings". */
   async folderPath(folderId: string): Promise<string> {
-    const folder = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(folderId)}?$select=id,name,parentReference`);
-    const parent = (folder.parentReference?.path || '').replace(/^\/drive\/root:?/, '');
-    // The drive root itself has no parent path.
-    if (!folder.parentReference?.path) return '/';
-    return decodeURIComponent(`${parent}/${folder.name}`.replace(/^\/{2,}/, '/'));
+    const folder = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(folderId)}?$select=id,name,parentReference,root`);
+    // Only the drive root has the root facet; a missing parent path alone proves nothing.
+    if (folder.root) return '/';
+    if (!folder.name || !folder.parentReference?.path) throw new Error('OneDrive returned no current location');
+    return `${parentFolder(folder.parentReference.path)}/${folder.name}`.replace(/^\/{2,}/, '/');
+  }
+
+  /** Delta omits files whose parent folder was renamed or moved, so ask for the path again. */
+  async currentItem(item: MediaItem): Promise<MediaItem> {
+    const current = await this.graph<DriveItem>(`/me/drive/items/${encodeURIComponent(item.id)}?$select=id,name,parentReference`);
+    const parentId = current.parentReference?.id;
+    if (!current.name || !parentId) throw new Error('OneDrive returned no current location');
+    const folderPath = await this.folderPath(parentId).catch((error: unknown) => {
+      // A 404 from this method means the file is deleted; a missing folder does not.
+      if (isNotFound(error)) throw new Error('OneDrive returned no current location');
+      throw error;
+    });
+    return { ...item, name: current.name, parent_id: parentId, folder_path: folderPath };
   }
 
   async mediaUrl(item: MediaItem): Promise<string> {
