@@ -27,6 +27,8 @@ export interface JobRecord {
   provider_job_id: string | null;
   attempts: number;
   error: string | null;
+  /** Blocked after transcription: the transcript is kept until the file is allowed to leave. */
+  held?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -169,9 +171,11 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
     // Terminal cleanup and receipt recovery do not depend on the source being available.
     const activeJobs = new Map<string, JobRecord>();
     const terminal: JobRecord[] = [];
+    const heldJobs: JobRecord[] = [];
     for (const id of active) {
       const job = await getJson<JobRecord>(deps.kv, jobKey(id));
       if (job && ACTIVE_STATUSES.has(job.status)) activeJobs.set(id, job);
+      else if (job?.status === 'blocked' && job.held) heldJobs.push(job);
       else if (job?.status === 'done' || job?.status === 'failed' || job?.status === 'blocked') terminal.push(job);
       else active.delete(id);
     }
@@ -232,9 +236,10 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
 
     // 2. Advance active jobs, least recently touched first, so stuck jobs
     // cannot starve the rest of the queue.
-    const jobs = [...activeJobs.values()].sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+    // Held jobs are rechecked under their own limit, so they never take a slot from a job that can run.
+    const oldest = (list: JobRecord[]) => list.sort((a, b) => a.updated_at.localeCompare(b.updated_at)).slice(0, maxJobs);
 
-    for (const job of jobs.slice(0, maxJobs)) {
+    for (const job of [...oldest([...activeJobs.values()]), ...oldest(heldJobs)]) {
       const id = job.item.id;
       const save = async (patch: Partial<JobRecord>) => {
         const updated = { ...job, ...patch, updated_at: now() };
@@ -298,13 +303,24 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
           if (!gone && (!watched || !registry.policy.external_privacy_classes.includes(privacyClass))) {
             const subject = watched ? `privacy_class ${privacyClass}` : 'a file moved out of the watched folder';
             const reason = `${subject} may not leave for an external ${job.status === 'queued' ? 'transcription' : 'summary'} provider`;
-            await save({ status: 'blocked', error: reason, decision: { ...job.decision, blocked_reason: reason } });
-            log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
-            await finishTerminal(job);
+            // A finished transcript cannot be made again for free: hold the job instead of ending it.
+            const held = job.status !== 'queued';
+            const known = job.held;
+            await save({ status: 'blocked', error: reason, held, decision: { ...job.decision, blocked_reason: reason } });
+            if (!known) log('media.blocked', { item_id: id, privacy_class: privacyClass, reason });
+            if (!held) await finishTerminal(job);
             return 'stop';
           }
           return gone ? 'gone' : 'ok';
         };
+        if (job.status === 'blocked') {
+          if ((await confirmLocation()) === 'stop') continue;
+          // Allowed now (or the source is gone): the next tick goes on from the saved transcript.
+          const { blocked_reason: _lifted, ...decision } = job.decision;
+          await save({ status: 'transcribed', error: null, held: undefined, decision });
+          log('media.unblocked', { item_id: id });
+          continue;
+        }
         let sourceGone = false;
         if (job.status === 'queued' || (job.status === 'transcribed' && cachedSummary === null)) {
           const location = await confirmLocation();
@@ -381,7 +397,7 @@ export async function runTick(input: PipelineDeps): Promise<TickResult> {
           committedSegments = transcript.segments.length;
         }
       } catch (error) {
-        if (job.status === 'transcribed' && typeof error === 'object' && error !== null && stateErrors.has(error)) {
+        if ((job.status === 'transcribed' || job.status === 'blocked') && typeof error === 'object' && error !== null && stateErrors.has(error)) {
           // The state store failed, not the job: a final failure would delete the finished transcript.
           log('media.state_pending', { item_id: id, status: job.status });
           continue;

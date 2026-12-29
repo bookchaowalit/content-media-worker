@@ -477,6 +477,7 @@ test('a job whose file left the watched folder is blocked before transcription a
     const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
     assert.equal(job.status, 'blocked');
     assert.match(job.error!, /moved out of the watched folder/);
+    assert.equal(Boolean(await kv.get('transcript:V1')), status === 'transcribed');
     assert.deepEqual([fixture.summaries(), fixture.writes()], [0, 0]);
   }
   assert.ok(calls.every(call => !call.url.includes('downloadUrl')));
@@ -536,27 +537,63 @@ test('finished work is still written after the source is deleted', async () => {
   }
 });
 
-test('a transcribed job under a stricter setting is not summarized and its transcript is purged, with cleanup retry', async () => {
-  let interrupt = true;
+test('a transcribed job under a stricter setting keeps its transcript and finishes once the class is set', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const strict = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') };
+  for (let tick = 0; tick < 7; tick += 1) await runTick(strict); // more than maxAttempts
+  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.equal(job.status, 'blocked');
+  assert.equal(job.error, 'privacy_class private may not leave for an external summary provider');
+  assert.ok(await kv.get('transcript:V1'));
+  assert.deepEqual([fixture.summaries(), fixture.writes(), fixture.reported.length], [0, 0, 0]);
+
+  const allowed = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=internal') };
+  await runTick(allowed);
+  await runTick(allowed);
+  const done = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  assert.deepEqual([done.status, done.error, done.decision.blocked_reason], ['done', null, undefined]);
+  assert.deepEqual([fixture.summaries(), fixture.writes()], [1, 1]);
+  assert.equal(await kv.get('transcript:V1'), null);
+  assert.deepEqual(JSON.parse((await kv.get('jobs:active'))!), []);
+});
+
+test('a blocked transcript survives a failed state write while the block is lifted', async () => {
+  let interrupt = false;
   class InterruptedKv extends MemoryKv {
-    override async delete(key: string) {
-      if (interrupt && key === 'transcript:V1') {
+    override async put(key: string, value: string) {
+      if (interrupt && key === 'job:V1') {
         interrupt = false;
-        throw new Error('fixture cleanup interrupted');
+        throw new Error('fixture state write interrupted');
       }
-      return super.delete(key);
+      return super.put(key, value);
     }
   }
   const kv = new InterruptedKv();
   const fixture = await outputJob(kv);
-  const deps = { ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') };
+  await runTick({ ...fixture.deps, privacyFolders: parsePrivacyFolders('/=private') });
+  interrupt = true;
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'blocked');
+  assert.ok(await kv.get('transcript:V1'));
+  await runTick(fixture.deps);
+  await runTick(fixture.deps);
+  assert.equal((JSON.parse((await kv.get('job:V1'))!) as JobRecord).status, 'done');
+});
+
+test('blocked transcripts do not take the slots of jobs that can run', async () => {
+  const kv = new MemoryKv();
+  const fixture = await outputJob(kv);
+  const deps = { ...fixture.deps, maxJobsPerTick: 1, privacyFolders: parsePrivacyFolders('/=private') };
   await runTick(deps);
-  const job = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
-  assert.equal(job.status, 'blocked');
-  assert.equal(job.error, 'privacy_class private may not leave for an external summary provider');
-  await runTick(deps);
-  assert.equal(await kv.get('transcript:V1'), null);
-  assert.deepEqual([fixture.summaries(), fixture.writes(), fixture.reported.length], [0, 0, 0]);
+  const blocked = JSON.parse((await kv.get('job:V1'))!) as JobRecord;
+  const other = { ...blocked, item: { ...blocked.item, id: 'V2' }, status: 'transcribed', held: undefined, updated_at: '2026-12-04T00:00:00.000Z' };
+  await kv.put('job:V2', JSON.stringify(other));
+  await kv.put('transcript:V2', (await kv.get('transcript:V1'))!);
+  await kv.put('summary:V2', 'cached summary');
+  await kv.put('jobs:active', JSON.stringify(['V1', 'V2']));
+  assert.equal((await runTick(deps)).done, 1);
+  assert.ok(await kv.get('transcript:V1'));
 });
 
 test('an invalid privacy setting is reported by name only', () => {
