@@ -24,6 +24,13 @@ test('Cloudflare fetch is health only and never calls out, whatever the request 
   }
 });
 
+test('Cloudflare GET /healthz answers the status only', async () => {
+  const response = await worker.fetch(new Request('https://worker.test/healthz'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/json');
+  assert.equal(await response.text(), '{"status":"ok"}');
+});
+
 test('Cloudflare cron tick fails closed without configuration and names only the missing variables', async () => {
   const realFetch = globalThis.fetch;
   const realLog = console.log;
