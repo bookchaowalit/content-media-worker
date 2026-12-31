@@ -4,8 +4,9 @@ Worker พกพาได้สำหรับถอดเสียงสื่�
 
 ที่มา: ย้ายมาจาก `solo-empire/infra/media-worker/` (2026-10-11) พร้อมประวัติ git ผ่าน `git subtree split`.
 
-- `vendor/media_router.ts` และ `vendor/media-transcription-routing.json` คือสำเนาของ router/registry จาก `solo-empire/infra/api/media_router.ts` และ `infra/platform/media-transcription-routing.json` (ต้นฉบับ routing contract ยังอยู่ใน solo-empire)
-- `systems/ai-data/media-transcription-pipeline.md` ใน solo-empire อธิบายสถาปัตยกรรม
+- `vendor/media_router.ts` และ `vendor/media-transcription-routing.json` คือสำเนาของ router/registry จาก repo เดิมซึ่งปิดแล้ว โค้ดใน repo นี้ใช้สำเนานี้
+- สถาปัตยกรรม: [DOCPACK/02-architecture.md](DOCPACK/02-architecture.md)
+- วิธีปล่อย ย้อนกลับ และตรวจ: [docs/RUNBOOK.md](docs/RUNBOOK.md)
 
 ## ใช้งาน
 

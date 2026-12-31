@@ -25,8 +25,8 @@ export default {
     ctx.waitUntil(runTick(deps).then(result => log('media.tick', { ...result })));
   },
 
-  /** Health only; no configuration detail and no manual trigger over HTTP. */
-  async fetch(): Promise<Response> {
+  /** Health only (GET /healthz, or any other request); no configuration detail and no manual trigger over HTTP. */
+  async fetch(_request?: Request): Promise<Response> {
     return new Response(JSON.stringify({ status: 'ok' }), { headers: { 'Content-Type': 'application/json' } });
   },
 };
